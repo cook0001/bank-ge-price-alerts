@@ -1,0 +1,233 @@
+package com.bankgepricealerts.logic;
+
+import com.bankgepricealerts.model.WikiPriceEntry;
+import com.google.gson.Gson;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonSyntaxException;
+import java.io.IOException;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import javax.inject.Inject;
+import javax.inject.Singleton;
+import lombok.Value;
+import lombok.extern.slf4j.Slf4j;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
+
+@Slf4j
+@Singleton
+public class WikiPriceClient
+{
+	public static final String LATEST_URL = "https://prices.runescape.wiki/api/v1/osrs/latest";
+	public static final String DAILY_24H_URL = "https://prices.runescape.wiki/api/v1/osrs/24h";
+	public static final String USER_AGENT =
+		"Bank GE Price Alerts - RuneLite Plugin by Daniel Cook (github.com/cook0001/bank-ge-price-alerts)";
+
+	private final OkHttpClient okHttpClient;
+	private final Gson gson;
+
+	@Inject
+	public WikiPriceClient(OkHttpClient okHttpClient, Gson gson)
+	{
+		this.okHttpClient = okHttpClient;
+		this.gson = gson;
+	}
+
+	@Value
+	public static class LatestQuote
+	{
+		long high;
+		long low;
+		long highTime;
+		long lowTime;
+	}
+
+	@Value
+	public static class DailyQuote
+	{
+		long avgHigh;
+		long avgLow;
+		long highVolume;
+		long lowVolume;
+	}
+
+	/**
+	 * Fetches both OSRS Wiki /latest and /24h price feeds synchronously on a background thread.
+	 * Never call on the RuneLite client thread or Swing EDT.
+	 */
+	public Map<Integer, WikiPriceEntry> fetchAllPrices() throws IOException
+	{
+		String latestBody = httpGet(LATEST_URL);
+		String dailyBody = httpGet(DAILY_24H_URL);
+		Map<Integer, LatestQuote> latest = parseLatestJson(gson, latestBody);
+		Map<Integer, DailyQuote> daily = parse24hJson(gson, dailyBody);
+		return mergeSnapshots(latest, daily);
+	}
+
+	private String httpGet(String url) throws IOException
+	{
+		Request request = new Request.Builder()
+			.url(url)
+			.header("User-Agent", USER_AGENT)
+			.header("Accept", "application/json")
+			.build();
+		try (Response response = okHttpClient.newCall(request).execute())
+		{
+			if (!response.isSuccessful())
+			{
+				throw new IOException("OSRS Wiki API returned HTTP " + response.code() + " for " + url);
+			}
+			ResponseBody body = response.body();
+			if (body == null)
+			{
+				throw new IOException("Empty response body from " + url);
+			}
+			return body.string();
+		}
+	}
+
+	public static Map<Integer, LatestQuote> parseLatestJson(Gson gson, String json)
+	{
+		Map<Integer, LatestQuote> out = new HashMap<>(4096);
+		JsonObject data = extractDataObject(gson, json);
+		if (data == null)
+		{
+			return out;
+		}
+		for (Map.Entry<String, JsonElement> entry : data.entrySet())
+		{
+			int itemId = parseItemId(entry.getKey());
+			if (itemId <= 0 || !entry.getValue().isJsonObject())
+			{
+				continue;
+			}
+			JsonObject obj = entry.getValue().getAsJsonObject();
+			long high = getLongOrZero(obj, "high");
+			long low = getLongOrZero(obj, "low");
+			long highTime = getLongOrZero(obj, "highTime");
+			long lowTime = getLongOrZero(obj, "lowTime");
+			if (high > 0L || low > 0L)
+			{
+				out.put(itemId, new LatestQuote(high, low, highTime, lowTime));
+			}
+		}
+		return out;
+	}
+
+	public static Map<Integer, DailyQuote> parse24hJson(Gson gson, String json)
+	{
+		Map<Integer, DailyQuote> out = new HashMap<>(4096);
+		JsonObject data = extractDataObject(gson, json);
+		if (data == null)
+		{
+			return out;
+		}
+		for (Map.Entry<String, JsonElement> entry : data.entrySet())
+		{
+			int itemId = parseItemId(entry.getKey());
+			if (itemId <= 0 || !entry.getValue().isJsonObject())
+			{
+				continue;
+			}
+			JsonObject obj = entry.getValue().getAsJsonObject();
+			long avgHigh = getLongOrZero(obj, "avgHighPrice");
+			long avgLow = getLongOrZero(obj, "avgLowPrice");
+			long highVol = getLongOrZero(obj, "highPriceVolume");
+			long lowVol = getLongOrZero(obj, "lowPriceVolume");
+			if (avgHigh > 0L || avgLow > 0L)
+			{
+				out.put(itemId, new DailyQuote(avgHigh, avgLow, highVol, lowVol));
+			}
+		}
+		return out;
+	}
+
+	public static Map<Integer, WikiPriceEntry> mergeSnapshots(
+		Map<Integer, LatestQuote> latest,
+		Map<Integer, DailyQuote> daily)
+	{
+		Set<Integer> allIds = new HashSet<>(latest.size() + daily.size());
+		allIds.addAll(latest.keySet());
+		allIds.addAll(daily.keySet());
+
+		Map<Integer, WikiPriceEntry> merged = new HashMap<>(allIds.size() * 2);
+		for (int id : allIds)
+		{
+			LatestQuote lq = latest.get(id);
+			DailyQuote dq = daily.get(id);
+			merged.put(id, new WikiPriceEntry(
+				id,
+				lq != null ? lq.getHigh() : 0L,
+				lq != null ? lq.getLow() : 0L,
+				lq != null ? lq.getHighTime() : 0L,
+				lq != null ? lq.getLowTime() : 0L,
+				dq != null ? dq.getAvgHigh() : 0L,
+				dq != null ? dq.getAvgLow() : 0L,
+				dq != null ? dq.getHighVolume() : 0L,
+				dq != null ? dq.getLowVolume() : 0L
+			));
+		}
+		return Collections.unmodifiableMap(merged);
+	}
+
+	private static JsonObject extractDataObject(Gson gson, String json)
+	{
+		if (json == null || json.trim().isEmpty())
+		{
+			return null;
+		}
+		try
+		{
+			JsonObject root = gson.fromJson(json, JsonObject.class);
+			if (root == null || !root.has("data") || !root.get("data").isJsonObject())
+			{
+				return null;
+			}
+			return root.getAsJsonObject("data");
+		}
+		catch (JsonSyntaxException ex)
+		{
+			log.warn("Failed to parse OSRS Wiki price payload", ex);
+			return null;
+		}
+	}
+
+	private static int parseItemId(String rawKey)
+	{
+		try
+		{
+			return Integer.parseInt(rawKey);
+		}
+		catch (NumberFormatException ex)
+		{
+			return -1;
+		}
+	}
+
+	private static long getLongOrZero(JsonObject obj, String member)
+	{
+		if (!obj.has(member))
+		{
+			return 0L;
+		}
+		JsonElement el = obj.get(member);
+		if (el == null || el.isJsonNull())
+		{
+			return 0L;
+		}
+		try
+		{
+			return el.getAsLong();
+		}
+		catch (RuntimeException ex)
+		{
+			return 0L;
+		}
+	}
+}
