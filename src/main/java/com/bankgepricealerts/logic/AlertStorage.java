@@ -5,8 +5,10 @@ import com.google.gson.Gson;
 import com.google.gson.JsonSyntaxException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import javax.annotation.Nullable;
 import javax.inject.Inject;
 import javax.inject.Singleton;
@@ -20,9 +22,11 @@ public class AlertStorage
 	public static final String CONFIG_GROUP = "bankgepricealerts";
 	private static final String KEY_ALERTS = "alerts_v1";
 	private static final String KEY_BANK_PREFIX = "bank_cache_";
+	private static final String KEY_PLACEHOLDERS_PREFIX = "bank_placeholders_";
 	private static final String KEY_SELECTED_TAB = "ui_selected_tab";
 	private static final String KEY_SORT_MODE = "ui_sort_mode";
 	private static final String KEY_MOVER_FILTER = "ui_mover_filter";
+	private static final String KEY_ALERT_FILTER = "ui_alert_filter";
 
 	private final ConfigManager configManager;
 	private final Gson gson;
@@ -72,6 +76,31 @@ public class AlertStorage
 			return;
 		}
 		configManager.setConfiguration(CONFIG_GROUP, key, encodeBankCache(bankCounts));
+	}
+
+	public Set<Integer> loadPlaceholderCache(long accountHash)
+	{
+		if (accountHash == -1L)
+		{
+			return new LinkedHashSet<>();
+		}
+		String key = placeholderCacheKey(accountHash);
+		return decodeIdSet(configManager.getConfiguration(CONFIG_GROUP, key));
+	}
+
+	public void savePlaceholderCache(long accountHash, Set<Integer> placeholderIds)
+	{
+		if (accountHash == -1L)
+		{
+			return;
+		}
+		String key = placeholderCacheKey(accountHash);
+		if (placeholderIds == null || placeholderIds.isEmpty())
+		{
+			configManager.unsetConfiguration(CONFIG_GROUP, key);
+			return;
+		}
+		configManager.setConfiguration(CONFIG_GROUP, key, encodeIdSet(placeholderIds));
 	}
 
 	public int loadSelectedTab()
@@ -140,9 +169,28 @@ public class AlertStorage
 		}
 	}
 
+	public String loadAlertFilter()
+	{
+		String raw = configManager.getConfiguration(CONFIG_GROUP, KEY_ALERT_FILTER);
+		return "TRIGGERED".equals(raw) ? "TRIGGERED" : "ALL";
+	}
+
+	public void saveAlertFilter(String filter)
+	{
+		if ("TRIGGERED".equals(filter) || "ALL".equals(filter))
+		{
+			configManager.setConfiguration(CONFIG_GROUP, KEY_ALERT_FILTER, filter);
+		}
+	}
+
 	public static String bankCacheKey(long accountHash)
 	{
 		return KEY_BANK_PREFIX + Long.toUnsignedString(accountHash);
+	}
+
+	public static String placeholderCacheKey(long accountHash)
+	{
+		return KEY_PLACEHOLDERS_PREFIX + Long.toUnsignedString(accountHash);
 	}
 
 	public static String serializeAlerts(Gson gson, List<PriceAlertRule> alerts)
@@ -236,5 +284,57 @@ public class AlertStorage
 			}
 		}
 		return map;
+	}
+
+	public static String encodeIdSet(Set<Integer> ids)
+	{
+		if (ids == null || ids.isEmpty())
+		{
+			return "";
+		}
+		StringBuilder sb = new StringBuilder(ids.size() * 6);
+		for (Integer id : ids)
+		{
+			if (id == null || id <= 0)
+			{
+				continue;
+			}
+			if (sb.length() > 0)
+			{
+				sb.append(',');
+			}
+			sb.append(id);
+		}
+		return sb.toString();
+	}
+
+	public static Set<Integer> decodeIdSet(@Nullable String encoded)
+	{
+		Set<Integer> ids = new LinkedHashSet<>();
+		if (encoded == null || encoded.trim().isEmpty())
+		{
+			return ids;
+		}
+		for (String part : encoded.split(","))
+		{
+			String trimmed = part.trim();
+			if (trimmed.isEmpty())
+			{
+				continue;
+			}
+			try
+			{
+				int id = Integer.parseInt(trimmed);
+				if (id > 0)
+				{
+					ids.add(id);
+				}
+			}
+			catch (NumberFormatException ignored)
+			{
+				// Skip corrupted entry
+			}
+		}
+		return ids;
 	}
 }

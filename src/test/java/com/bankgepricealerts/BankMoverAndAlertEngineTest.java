@@ -10,12 +10,15 @@ import com.bankgepricealerts.logic.BankMoverAnalyzer.MoverSortMode;
 import com.bankgepricealerts.logic.BankMoverAnalyzer.OverlayTagKind;
 import com.bankgepricealerts.model.PriceAlertRule;
 import com.bankgepricealerts.model.PriceAlertRule.AlertCondition;
+import com.bankgepricealerts.model.PriceBasis;
 import com.bankgepricealerts.model.WikiPriceEntry;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
@@ -30,6 +33,10 @@ public class BankMoverAndAlertEngineTest
 	private static final int FANG_ID = 26219;
 	private static final int SHARK_ID = 385;
 	private static final int LOW_VOL_ID = 99999;
+	private static final int STALE_ID = 12345;
+	private static final int PLACEHOLDER_AGS_ID = 11802;
+	private static final long NOW_EPOCH_MS = 1_700_000_000_000L;
+	private static final long NOW_EPOCH_SEC = NOW_EPOCH_MS / 1000L;
 
 	private static final ItemMetadataLookup METADATA = new ItemMetadataLookup()
 	{
@@ -46,6 +53,10 @@ public class BankMoverAndAlertEngineTest
 					return "Shark";
 				case LOW_VOL_ID:
 					return "Thinly traded item";
+				case STALE_ID:
+					return "Stale rare";
+				case PLACEHOLDER_AGS_ID:
+					return "Armadyl godsword";
 				default:
 					return "Item #" + itemId;
 			}
@@ -71,32 +82,32 @@ public class BankMoverAndAlertEngineTest
 	private Map<Integer, WikiPriceEntry> samplePrices()
 	{
 		Map<Integer, WikiPriceEntry> prices = new HashMap<>();
-		prices.put(WHIP_ID, new WikiPriceEntry(WHIP_ID, 1_660_000, 1_640_000, 100, 100, 1_510_000, 1_490_000, 80, 70));
-		prices.put(FANG_ID, new WikiPriceEntry(FANG_ID, 11_450_000, 11_350_000, 100, 100, 12_050_000, 11_950_000, 200, 200));
-		prices.put(SHARK_ID, new WikiPriceEntry(SHARK_ID, 800, 800, 100, 100, 800, 800, 50000, 50000));
-		prices.put(LOW_VOL_ID, new WikiPriceEntry(LOW_VOL_ID, 500_000, 500_000, 100, 100, 400_000, 400_000, 2, 1));
+		long freshSec = NOW_EPOCH_SEC - 300L;
+		prices.put(WHIP_ID, new WikiPriceEntry(WHIP_ID, 1_660_000, 1_640_000, freshSec, freshSec, 1_510_000, 1_490_000, 80, 70));
+		prices.put(FANG_ID, new WikiPriceEntry(FANG_ID, 11_450_000, 11_350_000, freshSec, freshSec, 12_050_000, 11_950_000, 200, 200));
+		prices.put(SHARK_ID, new WikiPriceEntry(SHARK_ID, 800, 800, freshSec, freshSec, 800, 800, 50000, 50000));
+		prices.put(LOW_VOL_ID, new WikiPriceEntry(LOW_VOL_ID, 500_000, 500_000, freshSec, freshSec, 400_000, 400_000, 2, 1));
 		return prices;
 	}
 
 	@Test
 	public void computesBankTotalsMoversAndHighlightsAccurately()
 	{
-		AnalysisParams params = new AnalysisParams(5.0, 100_000L, 20L, 30 * 60_000L, 1_000_000L, MoverSortMode.STACK_GP_DELTA);
-		BankMarketReport report = BankMoverAnalyzer.analyze(sampleBank(), samplePrices(), Collections.emptyList(), METADATA, params);
+		AnalysisParams params = new AnalysisParams(
+			5.0, 100_000L, 20L, 24 * 3600L, 30 * 60_000L, NOW_EPOCH_MS, MoverSortMode.STACK_GP_DELTA, PriceBasis.WIKI_MID);
+		BankMarketReport report = BankMoverAnalyzer.analyze(
+			sampleBank(), Collections.emptySet(), samplePrices(), Collections.emptyList(), METADATA, params);
 
 		assertTrue(report.isBankLoaded());
 		assertTrue(report.isPricesLoaded());
-		// 3.3M + 11.4M + 400k + 500k = 15.6M
 		assertEquals(15_600_000L, report.getTotalBankGeValue());
-		// +300k - 600k + 0 + 100k = -200k
 		assertEquals(-200_000L, report.getTotalBank24hDeltaGp());
 
-		// LOW_VOL_ID excluded from movers because volume (3) < 20
 		assertEquals(3, report.getMovers().size());
 		assertEquals(1, report.getQualifyingGainers());
 		assertEquals(1, report.getQualifyingLosers());
+		assertEquals(0, report.getStaleSkippedCount());
 
-		// STACK_GP_DELTA sorts largest absolute GP impact first: Fang (-600k), Whip (+300k), Shark (0)
 		assertEquals(FANG_ID, report.getMovers().get(0).getItemId());
 		assertEquals(WHIP_ID, report.getMovers().get(1).getItemId());
 		assertEquals(SHARK_ID, report.getMovers().get(2).getItemId());
@@ -106,6 +117,7 @@ public class BankMoverAndAlertEngineTest
 		assertNotNull(whipTag);
 		assertEquals(OverlayTagKind.MOVER_GAIN, whipTag.getKind());
 		assertEquals("+10%", whipTag.getBadge());
+		assertEquals(300_000L, whipTag.getStackDeltaGp());
 
 		BankOverlayTag fangTag = report.getMoverHighlights().get(FANG_ID);
 		assertNotNull(fangTag);
@@ -119,75 +131,120 @@ public class BankMoverAndAlertEngineTest
 	@Test
 	public void sortsMoversDescendingForPercentAndStackValueAndAscendingForName()
 	{
-		AnalysisParams pctParams = new AnalysisParams(5.0, 100_000L, 20L, 30 * 60_000L, 1_000_000L, MoverSortMode.PERCENT_MOVE);
-		BankMarketReport pctReport = BankMoverAnalyzer.analyze(sampleBank(), samplePrices(), Collections.emptyList(), METADATA, pctParams);
-		// Whip (+10%) > Fang (-5%) > Shark (0%)
+		AnalysisParams pctParams = new AnalysisParams(
+			5.0, 100_000L, 20L, 24 * 3600L, 30 * 60_000L, NOW_EPOCH_MS, MoverSortMode.PERCENT_MOVE, PriceBasis.WIKI_MID);
+		BankMarketReport pctReport = BankMoverAnalyzer.analyze(
+			sampleBank(), Collections.emptySet(), samplePrices(), Collections.emptyList(), METADATA, pctParams);
 		assertEquals(WHIP_ID, pctReport.getMovers().get(0).getItemId());
 		assertEquals(FANG_ID, pctReport.getMovers().get(1).getItemId());
 
-		AnalysisParams valParams = new AnalysisParams(5.0, 100_000L, 20L, 30 * 60_000L, 1_000_000L, MoverSortMode.STACK_VALUE);
-		BankMarketReport valReport = BankMoverAnalyzer.analyze(sampleBank(), samplePrices(), Collections.emptyList(), METADATA, valParams);
-		// Fang (11.4M) > Whip (3.3M) > Shark (400k)
+		AnalysisParams valParams = new AnalysisParams(
+			5.0, 100_000L, 20L, 24 * 3600L, 30 * 60_000L, NOW_EPOCH_MS, MoverSortMode.STACK_VALUE, PriceBasis.WIKI_MID);
+		BankMarketReport valReport = BankMoverAnalyzer.analyze(
+			sampleBank(), Collections.emptySet(), samplePrices(), Collections.emptyList(), METADATA, valParams);
 		assertEquals(FANG_ID, valReport.getMovers().get(0).getItemId());
 		assertEquals(WHIP_ID, valReport.getMovers().get(1).getItemId());
 
-		AnalysisParams nameParams = new AnalysisParams(5.0, 100_000L, 20L, 30 * 60_000L, 1_000_000L, MoverSortMode.NAME);
-		BankMarketReport nameReport = BankMoverAnalyzer.analyze(sampleBank(), samplePrices(), Collections.emptyList(), METADATA, nameParams);
+		AnalysisParams nameParams = new AnalysisParams(
+			5.0, 100_000L, 20L, 24 * 3600L, 30 * 60_000L, NOW_EPOCH_MS, MoverSortMode.NAME, PriceBasis.WIKI_MID);
+		BankMarketReport nameReport = BankMoverAnalyzer.analyze(
+			sampleBank(), Collections.emptySet(), samplePrices(), Collections.emptyList(), METADATA, nameParams);
 		assertEquals("Abyssal whip", nameReport.getMovers().get(0).getName());
 		assertEquals("Osmumten's fang", nameReport.getMovers().get(1).getName());
 		assertEquals("Shark", nameReport.getMovers().get(2).getName());
 	}
 
 	@Test
-	public void evaluatesAlertsCooldownOnlyWhenBankedAndOrdering()
+	public void skipsStaleQuotesFromMoversWhilePreservingBankTotal()
 	{
-		long now = 5_000_000L;
-		long cooldownMs = 30 * 60_000L;
-
-		PriceAlertRule sellHit = new PriceAlertRule("1", WHIP_ID, "Abyssal whip", AlertCondition.SELL_ABOVE, 1_600_000L, true, true, 0L);
-		PriceAlertRule buyHitInCooldown = new PriceAlertRule("2", FANG_ID, "Osmumten's fang", AlertCondition.BUY_BELOW, 11_500_000L, true, false, now - 60_000L);
-		PriceAlertRule bankGatedMiss = new PriceAlertRule("3", 11802, "Armadyl godsword", AlertCondition.SELL_ABOVE, 1_000L, true, true, 0L);
-		PriceAlertRule disabledHit = new PriceAlertRule("4", SHARK_ID, "Shark", AlertCondition.BUY_BELOW, 900L, false, false, 0L);
+		Map<Integer, Integer> bank = sampleBank();
+		bank.put(STALE_ID, 1);
 
 		Map<Integer, WikiPriceEntry> prices = samplePrices();
-		prices.put(11802, new WikiPriceEntry(11802, 12_000_000, 11_900_000, 100, 100, 12_000_000, 11_900_000, 50, 50));
+		long staleSec = NOW_EPOCH_SEC - (30 * 3600L);
+		prices.put(STALE_ID, new WikiPriceEntry(STALE_ID, 2_000_000, 2_000_000, staleSec, staleSec, 1_000_000, 1_000_000, 50, 50));
 
-		List<PriceAlertRule> rules = Arrays.asList(disabledHit, bankGatedMiss, buyHitInCooldown, sellHit);
-		AnalysisParams params = new AnalysisParams(5.0, 100_000L, 20L, cooldownMs, now, MoverSortMode.STACK_GP_DELTA);
-		BankMarketReport report = BankMoverAnalyzer.analyze(sampleBank(), prices, rules, METADATA, params);
+		AnalysisParams params = new AnalysisParams(
+			5.0, 100_000L, 20L, 24 * 3600L, 30 * 60_000L, NOW_EPOCH_MS, MoverSortMode.STACK_GP_DELTA, PriceBasis.WIKI_MID);
+		BankMarketReport report = BankMoverAnalyzer.analyze(
+			bank, Collections.emptySet(), prices, Collections.emptyList(), METADATA, params);
 
-		assertEquals(2, report.getActiveTriggeredAlerts());
+		// Still included in Bank GE Value (+2M)
+		assertEquals(17_600_000L, report.getTotalBankGeValue());
+		// Excluded from movers and bank mover highlights
+		assertEquals(1, report.getStaleSkippedCount());
+		assertEquals(3, report.getMovers().size());
+		assertNull(report.getMoverHighlights().get(STALE_ID));
+	}
+
+	@Test
+	public void evaluatesAlertsPlaceholdersPriceBasisCooldownAndOrdering()
+	{
+		long cooldownMs = 30 * 60_000L;
+		Set<Integer> placeholders = new HashSet<>(Collections.singletonList(PLACEHOLDER_AGS_ID));
+
+		PriceAlertRule sellHit = new PriceAlertRule("1", WHIP_ID, "Abyssal whip", AlertCondition.SELL_ABOVE, 1_645_000L, true, true, 0L);
+		PriceAlertRule buyHitInCooldown = new PriceAlertRule("2", FANG_ID, "Osmumten's fang", AlertCondition.BUY_BELOW, 11_500_000L, true, false, NOW_EPOCH_MS - 60_000L);
+		PriceAlertRule placeholderBankGatedSell = new PriceAlertRule("3", PLACEHOLDER_AGS_ID, "Armadyl godsword", AlertCondition.SELL_ABOVE, 1_000L, true, true, 0L);
+		PriceAlertRule placeholderBuyRestock = new PriceAlertRule("4", PLACEHOLDER_AGS_ID, "Armadyl godsword", AlertCondition.BUY_BELOW, 12_500_000L, true, false, 0L);
+		PriceAlertRule disabledHit = new PriceAlertRule("5", SHARK_ID, "Shark", AlertCondition.BUY_BELOW, 900L, false, false, 0L);
+
+		Map<Integer, WikiPriceEntry> prices = samplePrices();
+		long freshSec = NOW_EPOCH_SEC - 120L;
+		prices.put(PLACEHOLDER_AGS_ID, new WikiPriceEntry(PLACEHOLDER_AGS_ID, 12_000_000, 11_900_000, freshSec, freshSec, 12_000_000, 11_900_000, 50, 50));
+
+		List<PriceAlertRule> rules = Arrays.asList(disabledHit, placeholderBankGatedSell, placeholderBuyRestock, buyHitInCooldown, sellHit);
+
+		// With WIKI_MID: Whip mid is 1.65M >= 1.645M (SELL hit!), AGS placeholder buy is hit, AGS bank-only sell is NOT hit
+		AnalysisParams midParams = new AnalysisParams(
+			5.0, 100_000L, 20L, 24 * 3600L, cooldownMs, NOW_EPOCH_MS, MoverSortMode.STACK_GP_DELTA, PriceBasis.WIKI_MID);
+		BankMarketReport report = BankMoverAnalyzer.analyze(sampleBank(), placeholders, prices, rules, METADATA, midParams);
+
+		assertEquals(3, report.getActiveTriggeredAlerts());
+		assertEquals(1, report.getPlaceholderCount());
+		// Placeholder item is NEVER included in bank GE value or mover highlights
+		assertEquals(15_600_000L, report.getTotalBankGeValue());
+		assertNull(report.getMoverHighlights().get(PLACEHOLDER_AGS_ID));
+
 		List<AlertEvaluation> evals = report.getAlertEvaluations();
-		assertEquals(4, evals.size());
+		assertEquals(5, evals.size());
 
-		// Triggered alerts must sort first (alphabetically: Abyssal whip, Osmumten's fang), then enabled non-triggered, then disabled
+		// Triggered alerts sort first alphabetically: Abyssal whip, Armadyl godsword (BUY), Osmumten's fang
 		assertEquals("1", evals.get(0).getRule().getId());
 		assertTrue(evals.get(0).isTriggered());
 		assertTrue(evals.get(0).shouldNotifyNow());
 
-		assertEquals("2", evals.get(1).getRule().getId());
+		assertEquals("4", evals.get(1).getRule().getId());
 		assertTrue(evals.get(1).isTriggered());
-		assertTrue(evals.get(1).isInCooldown());
-		assertFalse(evals.get(1).shouldNotifyNow());
+		assertTrue(evals.get(1).isPlaceholderInBank());
+		assertEquals(0, evals.get(1).getBankQuantity());
 
-		assertEquals("3", evals.get(2).getRule().getId());
-		assertTrue(evals.get(2).isConditionMet());
-		assertFalse(evals.get(2).isBankedRequirementMet());
-		assertFalse(evals.get(2).isTriggered());
+		assertEquals("2", evals.get(2).getRule().getId());
+		assertTrue(evals.get(2).isTriggered());
+		assertTrue(evals.get(2).isInCooldown());
+		assertFalse(evals.get(2).shouldNotifyNow());
 
-		assertEquals("4", evals.get(3).getRule().getId());
+		// Placeholder does NOT satisfy onlyWhenBanked!
+		assertEquals("3", evals.get(3).getRule().getId());
+		assertTrue(evals.get(3).isConditionMet());
+		assertTrue(evals.get(3).isPlaceholderInBank());
+		assertFalse(evals.get(3).isBankedRequirementMet());
 		assertFalse(evals.get(3).isTriggered());
 
-		BankOverlayTag whipAlert = report.getAlertHighlights().get(WHIP_ID);
-		assertNotNull(whipAlert);
-		assertEquals(OverlayTagKind.SELL_ALERT, whipAlert.getKind());
-		assertEquals("SELL", whipAlert.getBadge());
+		assertEquals("5", evals.get(4).getRule().getId());
+		assertFalse(evals.get(4).isTriggered());
 
-		BankOverlayTag fangAlert = report.getAlertHighlights().get(FANG_ID);
-		assertNotNull(fangAlert);
-		assertEquals(OverlayTagKind.BUY_ALERT, fangAlert.getKind());
-		assertEquals("BUY", fangAlert.getBadge());
+		BankOverlayTag agsTag = report.getAlertHighlights().get(PLACEHOLDER_AGS_ID);
+		assertNotNull(agsTag);
+		assertEquals(OverlayTagKind.BUY_ALERT, agsTag.getKind());
+		assertEquals("BUY", agsTag.getBadge());
 
-		assertNull(report.getAlertHighlights().get(SHARK_ID));
+		// With INSTANT_EXECUTION: Whip instant-sell low is 1.64M < 1.645M, so sellHit does NOT trigger!
+		AnalysisParams execParams = new AnalysisParams(
+			5.0, 100_000L, 20L, 24 * 3600L, cooldownMs, NOW_EPOCH_MS, MoverSortMode.STACK_GP_DELTA, PriceBasis.INSTANT_EXECUTION);
+		BankMarketReport execReport = BankMoverAnalyzer.analyze(sampleBank(), placeholders, prices, Collections.singletonList(sellHit), METADATA, execParams);
+		assertEquals(0, execReport.getActiveTriggeredAlerts());
+		assertFalse(execReport.getAlertEvaluations().get(0).isTriggered());
+		assertEquals(1_640_000L, execReport.getAlertEvaluations().get(0).getCurrentPrice());
 	}
 }

@@ -76,4 +76,43 @@ public class WikiPriceEntry
 		}
 		return ((double) getUnitChangeGp() * 100.0) / (double) avg24h;
 	}
+
+	public long getLatestTradeEpochSec()
+	{
+		return Math.max(Math.max(0L, latestHighTime), Math.max(0L, latestLowTime));
+	}
+
+	public boolean isQuoteFresh(long nowEpochSec, long maxAgeSec)
+	{
+		if (maxAgeSec <= 0L)
+		{
+			return true;
+		}
+		long latestTrade = getLatestTradeEpochSec();
+		if (latestTrade <= 0L)
+		{
+			return false;
+		}
+		long age = nowEpochSec - latestTrade;
+		return age <= maxAgeSec;
+	}
+
+	public long getPriceForAlert(PriceAlertRule.AlertCondition condition, PriceBasis basis)
+	{
+		PriceBasis resolved = basis != null ? basis : PriceBasis.WIKI_MID;
+		if (resolved == PriceBasis.WIKI_MID)
+		{
+			return getLatestMid();
+		}
+		boolean isSell = condition == PriceAlertRule.AlertCondition.SELL_ABOVE;
+		if (resolved == PriceBasis.INSTANT_EXECUTION)
+		{
+			// Instant sell executes at Wiki low; instant buy executes at Wiki high
+			long preferred = isSell ? latestLow : latestHigh;
+			return preferred > 0L ? preferred : getLatestMid();
+		}
+		// TOP_OFFER: high for sell offers, low for buy offers
+		long preferred = isSell ? latestHigh : latestLow;
+		return preferred > 0L ? preferred : getLatestMid();
+	}
 }

@@ -1,6 +1,7 @@
 package com.bankgepricealerts;
 
 import com.bankgepricealerts.logic.AlertStorage;
+import com.bankgepricealerts.model.PriceBasis;
 import java.awt.Color;
 import net.runelite.client.config.Config;
 import net.runelite.client.config.ConfigGroup;
@@ -83,6 +84,18 @@ public interface BankGePriceAlertsConfig extends Config
 		return 30;
 	}
 
+	@ConfigItem(
+		keyName = "priceBasis",
+		name = "Alert price basis",
+		description = "Wiki price used when evaluating alerts: Wiki Mid, Instant Sell/Buy (low for sell, high for buy), or Top Offer (high for sell, low for buy)",
+		section = pollingSection,
+		position = 4
+	)
+	default PriceBasis priceBasis()
+	{
+		return PriceBasis.WIKI_MID;
+	}
+
 	@Range(min = 1, max = 50)
 	@ConfigItem(
 		keyName = "minMoverPercent",
@@ -122,6 +135,19 @@ public interface BankGePriceAlertsConfig extends Config
 		return 20;
 	}
 
+	@Range(min = 0, max = 168)
+	@ConfigItem(
+		keyName = "maxQuoteAgeHours",
+		name = "Max quote age (hrs)",
+		description = "Ignore bank movers whose latest Wiki trade is older than this many hours (0 disables stale filtering)",
+		section = moversSection,
+		position = 3
+	)
+	default int maxQuoteAgeHours()
+	{
+		return 24;
+	}
+
 	@ConfigItem(
 		keyName = "highlightAlertsInBank",
 		name = "Highlight triggered alerts",
@@ -147,11 +173,35 @@ public interface BankGePriceAlertsConfig extends Config
 	}
 
 	@ConfigItem(
+		keyName = "highlightBuyOnPlaceholders",
+		name = "Mark BUY alerts on placeholders",
+		description = "Draw a dashed BUY border and badge on empty bank placeholders when a Buy Below alert triggers",
+		section = highlightsSection,
+		position = 2
+	)
+	default boolean highlightBuyOnPlaceholders()
+	{
+		return true;
+	}
+
+	@ConfigItem(
+		keyName = "showBankHoverTooltip",
+		name = "Bank hover price tooltip",
+		description = "Show live Wiki buy/sell spread, 24h move, and target details when hovering highlighted items in your bank",
+		section = highlightsSection,
+		position = 3
+	)
+	default boolean showBankHoverTooltip()
+	{
+		return true;
+	}
+
+	@ConfigItem(
 		keyName = "alertSellColor",
 		name = "Sell alert color",
 		description = "Border and badge color for triggered Sell Above alerts in the bank",
 		section = highlightsSection,
-		position = 2
+		position = 4
 	)
 	default Color alertSellColor()
 	{
@@ -163,7 +213,7 @@ public interface BankGePriceAlertsConfig extends Config
 		name = "Buy alert color",
 		description = "Border and badge color for triggered Buy Below alerts in the bank",
 		section = highlightsSection,
-		position = 3
+		position = 5
 	)
 	default Color alertBuyColor()
 	{
@@ -175,7 +225,7 @@ public interface BankGePriceAlertsConfig extends Config
 		name = "Mover gain color",
 		description = "Border and badge color for positive 24h movers in the bank",
 		section = highlightsSection,
-		position = 4
+		position = 6
 	)
 	default Color moverGainColor()
 	{
@@ -187,7 +237,7 @@ public interface BankGePriceAlertsConfig extends Config
 		name = "Mover loss color",
 		description = "Border and badge color for negative 24h movers in the bank",
 		section = highlightsSection,
-		position = 5
+		position = 7
 	)
 	default Color moverLossColor()
 	{

@@ -6,12 +6,15 @@ import com.bankgepricealerts.logic.WikiPriceClient;
 import com.bankgepricealerts.model.AccountMode;
 import com.bankgepricealerts.model.PriceAlertRule;
 import com.bankgepricealerts.model.PriceAlertRule.AlertCondition;
+import com.bankgepricealerts.model.PriceBasis;
 import com.bankgepricealerts.model.WikiPriceEntry;
 import com.google.gson.Gson;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
@@ -131,6 +134,28 @@ public class WikiPriceParsingAndFormatTest
 		String key = AlertStorage.bankCacheKey(-987654321012345L);
 		assertTrue(key.startsWith("bank_cache_"));
 		assertFalse(key.contains("-"));
+
+		Set<Integer> placeholders = new LinkedHashSet<>(Arrays.asList(4151, 26219));
+		String encodedIds = AlertStorage.encodeIdSet(placeholders);
+		assertEquals(placeholders, AlertStorage.decodeIdSet(encodedIds));
+		String phKey = AlertStorage.placeholderCacheKey(-987654321012345L);
+		assertTrue(phKey.startsWith("bank_placeholders_"));
+		assertFalse(phKey.contains("-"));
+	}
+
+	@Test
+	public void evaluatesPriceBasisAndQuoteFreshness()
+	{
+		WikiPriceEntry entry = new WikiPriceEntry(4151, 1_600_000L, 1_500_000L, 10_000L, 9_500L, 1_500_000L, 1_500_000L, 100L, 100L);
+		assertEquals(1_550_000L, entry.getPriceForAlert(AlertCondition.SELL_ABOVE, PriceBasis.WIKI_MID));
+		assertEquals(1_500_000L, entry.getPriceForAlert(AlertCondition.SELL_ABOVE, PriceBasis.INSTANT_EXECUTION));
+		assertEquals(1_600_000L, entry.getPriceForAlert(AlertCondition.BUY_BELOW, PriceBasis.INSTANT_EXECUTION));
+		assertEquals(1_600_000L, entry.getPriceForAlert(AlertCondition.SELL_ABOVE, PriceBasis.TOP_OFFER));
+		assertEquals(1_500_000L, entry.getPriceForAlert(AlertCondition.BUY_BELOW, PriceBasis.TOP_OFFER));
+
+		assertTrue(entry.isQuoteFresh(10_000L + 3600L, 24 * 3600L));
+		assertFalse(entry.isQuoteFresh(10_000L + 25 * 3600L, 24 * 3600L));
+		assertTrue(entry.isQuoteFresh(10_000L + 200 * 3600L, 0L));
 	}
 
 	@Test

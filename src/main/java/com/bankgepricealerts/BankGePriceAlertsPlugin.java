@@ -12,6 +12,7 @@ import com.bankgepricealerts.logic.WikiPriceClient;
 import com.bankgepricealerts.model.AccountMode;
 import com.bankgepricealerts.model.PriceAlertRule;
 import com.bankgepricealerts.model.PriceAlertRule.AlertCondition;
+import com.bankgepricealerts.model.PriceBasis;
 import com.bankgepricealerts.model.WikiPriceEntry;
 import com.bankgepricealerts.overlay.BankPriceOverlay;
 import com.bankgepricealerts.ui.BankGePriceAlertsPanel;
@@ -47,12 +48,17 @@ import net.runelite.api.GameState;
 import net.runelite.api.Item;
 import net.runelite.api.ItemComposition;
 import net.runelite.api.ItemContainer;
+import net.runelite.api.MenuAction;
+import net.runelite.api.MenuEntry;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
 import net.runelite.api.events.ItemContainerChanged;
+import net.runelite.api.events.MenuOpened;
 import net.runelite.api.events.VarbitChanged;
+import net.runelite.api.gameval.InterfaceID;
 import net.runelite.api.gameval.InventoryID;
 import net.runelite.api.gameval.VarbitID;
+import net.runelite.api.widgets.Widget;
 import net.runelite.client.Notifier;
 import net.runelite.client.callback.ClientThread;
 import net.runelite.client.chat.ChatColorType;
@@ -123,10 +129,12 @@ public class BankGePriceAlertsPlugin extends Plugin
 	private final Map<Integer, String> itemNameCache = new ConcurrentHashMap<>();
 	private final Map<Integer, Integer> highAlchCache = new ConcurrentHashMap<>();
 	private final Map<Integer, Integer> rawToCanonicalCache = new ConcurrentHashMap<>();
+	private final Set<Integer> rawPlaceholderIds = ConcurrentHashMap.newKeySet();
 	private final AtomicBoolean fetchInProgress = new AtomicBoolean(false);
 
 	private final List<PriceAlertRule> alertRules = new ArrayList<>();
 	private Map<Integer, Integer> bankCounts = Collections.emptyMap();
+	private Set<Integer> placeholderIds = Collections.emptySet();
 	private Map<Integer, WikiPriceEntry> wikiPrices = Collections.emptyMap();
 
 	private volatile BankMarketReport latestReport = BankMarketReport.empty();
@@ -137,6 +145,7 @@ public class BankGePriceAlertsPlugin extends Plugin
 	private volatile String lastErrorMessage = null;
 	private volatile MoverSortMode activeSortMode = MoverSortMode.STACK_GP_DELTA;
 	private volatile String activeMoverFilter = "ALL";
+	private volatile String activeAlertFilter = "ALL";
 	private volatile int savedSelectedTab = 0;
 
 	private ScheduledExecutorService scheduler;
@@ -168,11 +177,14 @@ public class BankGePriceAlertsPlugin extends Plugin
 			alertRules.clear();
 			alertRules.addAll(storage.loadAlerts());
 			bankCounts = Collections.emptyMap();
+			placeholderIds = Collections.emptySet();
 			wikiPrices = Collections.emptyMap();
 		}
+		rawPlaceholderIds.clear();
 
 		activeSortMode = storage.loadSortMode();
 		activeMoverFilter = storage.loadMoverFilter();
+		activeAlertFilter = storage.loadAlertFilter();
 		savedSelectedTab = storage.loadSelectedTab();
 		activeAccountHash = -1L;
 		accountMode = AccountMode.STANDARD;
@@ -254,11 +266,13 @@ public class BankGePriceAlertsPlugin extends Plugin
 		{
 			alertRules.clear();
 			bankCounts = Collections.emptyMap();
+			placeholderIds = Collections.emptySet();
 			wikiPrices = Collections.emptyMap();
 		}
 		itemNameCache.clear();
 		highAlchCache.clear();
 		rawToCanonicalCache.clear();
+		rawPlaceholderIds.clear();
 		latestReport = BankMarketReport.empty();
 		activeAccountHash = -1L;
 		accountMode = AccountMode.STANDARD;
@@ -280,7 +294,9 @@ public class BankGePriceAlertsPlugin extends Plugin
 				synchronized (stateLock)
 				{
 					bankCounts = Collections.emptyMap();
+					placeholderIds = Collections.emptySet();
 				}
+				rawPlaceholderIds.clear();
 				recomputeReportAndNotify(false);
 			}
 		}
@@ -333,6 +349,118 @@ public class BankGePriceAlertsPlugin extends Plugin
 	}
 
 	@Subscribe
+	public void onMenuOpened(MenuOpened event)
+	{
+		MenuEntry[] entries = event.getMenuEntries();
+		if (entries == null || entries.length == 0)
+		{
+			return;
+		}
+
+		MenuEntry bankSlotEntry = null;
+		for (MenuEntry entry : entries)
+		{
+			if (entry == null)
+			{
+				continue;
+			}
+			if ("Set GE alert".equals(entry.getOption()))
+			{
+				return;
+			}
+			if (entry.getParam1() == InterfaceID.Bankmain.ITEMS && entry.getParam0() >= 0)
+			{
+				bankSlotEntry = entry;
+			}
+		}
+
+		if (bankSlotEntry == null)
+		{
+			return;
+		}
+
+		Widget bankItems = client.getWidget(InterfaceID.Bankmain.ITEMS);
+		if (bankItems == null)
+		{
+			return;
+		}
+		Widget slotWidget = bankItems.getChild(bankSlotEntry.getParam0());
+		if (slotWidget == null)
+		{
+			return;
+		}
+		int rawId = slotWidget.getItemId();
+		if (rawId <= 0)
+		{
+			return;
+		}
+
+		ItemComposition rawComp = itemManager.getItemComposition(rawId);
+		if (rawComp != null && rawComp.getPlaceholderTemplateId() != -1)
+		{
+			rawPlaceholderIds.add(rawId);
+		}
+
+		int canonicalId = itemManager.canonicalize(rawId);
+		if (canonicalId <= 0)
+		{
+			return;
+		}
+		rawToCanonicalCache.put(rawId, canonicalId);
+
+		ItemComposition canonicalComp = itemManager.getItemComposition(canonicalId);
+		if (canonicalComp == null)
+		{
+			return;
+		}
+
+		boolean hasWikiPrice;
+		synchronized (stateLock)
+		{
+			hasWikiPrice = wikiPrices.containsKey(canonicalId);
+		}
+		if (!canonicalComp.isTradeable() && !hasWikiPrice)
+		{
+			return;
+		}
+
+		String itemName = canonicalComp.getName();
+		if (itemName == null || itemName.trim().isEmpty() || "null".equalsIgnoreCase(itemName))
+		{
+			return;
+		}
+		itemNameCache.put(canonicalId, itemName);
+
+		final int targetItemId = canonicalId;
+		final String targetItemName = itemName;
+		client.getMenu().createMenuEntry(-1)
+			.setOption("Set GE alert")
+			.setTarget(bankSlotEntry.getTarget())
+			.setType(MenuAction.RUNELITE)
+			.setParam0(bankSlotEntry.getParam0())
+			.setParam1(bankSlotEntry.getParam1())
+			.onClick(e -> openWatchForItemFromBank(targetItemId, targetItemName));
+	}
+
+	private void openWatchForItemFromBank(int itemId, String itemName)
+	{
+		WikiPriceEntry entry = getWikiPrice(itemId);
+		long livePrice = entry != null ? entry.getLatestMid() : 0L;
+		SwingUtilities.invokeLater(() ->
+		{
+			if (navButton != null)
+			{
+				clientToolbar.openPanel(navButton);
+			}
+			if (panel != null)
+			{
+				panel.openWatchForNewItem(itemId, itemName, livePrice);
+				panel.setStatusMessage("Set target for " + itemName, false);
+			}
+		});
+	}
+
+	@Subscribe
 	public void onConfigChanged(ConfigChanged event)
 	{
 		if (!AlertStorage.CONFIG_GROUP.equals(event.getGroup()))
@@ -352,8 +480,10 @@ public class BankGePriceAlertsPlugin extends Plugin
 			return;
 		}
 		if ("minMoverPercent".equals(key) || "minStackValueGp".equals(key)
-			|| "minDailyVolume".equals(key) || "alertCooldownMinutes".equals(key)
-			|| "highlightAlertsInBank".equals(key) || "highlightMoversInBank".equals(key))
+			|| "minDailyVolume".equals(key) || "maxQuoteAgeHours".equals(key)
+			|| "alertCooldownMinutes".equals(key) || "priceBasis".equals(key)
+			|| "highlightAlertsInBank".equals(key) || "highlightMoversInBank".equals(key)
+			|| "highlightBuyOnPlaceholders".equals(key) || "showBankHoverTooltip".equals(key))
 		{
 			recomputeReportAndNotify(false);
 		}
@@ -366,13 +496,19 @@ public class BankGePriceAlertsPlugin extends Plugin
 		if (hash != -1L && hash != activeAccountHash)
 		{
 			activeAccountHash = hash;
-			Map<Integer, Integer> cached = storage.loadBankCache(hash);
+			Map<Integer, Integer> cachedBank = storage.loadBankCache(hash);
+			Set<Integer> cachedPlaceholders = storage.loadPlaceholderCache(hash);
+			cachedPlaceholders.removeAll(cachedBank.keySet());
 			synchronized (stateLock)
 			{
-				bankCounts = cached.isEmpty()
+				bankCounts = cachedBank.isEmpty()
 					? Collections.emptyMap()
-					: Collections.unmodifiableMap(new LinkedHashMap<>(cached));
+					: Collections.unmodifiableMap(new LinkedHashMap<>(cachedBank));
+				placeholderIds = cachedPlaceholders.isEmpty()
+					? Collections.emptySet()
+					: Collections.unmodifiableSet(new HashSet<>(cachedPlaceholders));
 			}
+			rawPlaceholderIds.clear();
 			resolveMetadataAndRecomputeOnClientThread();
 		}
 		else
@@ -392,15 +528,22 @@ public class BankGePriceAlertsPlugin extends Plugin
 
 		Item[] items = bankContainer.getItems();
 		Map<Integer, Integer> counts = new LinkedHashMap<>();
+		Set<Integer> placeholders = new HashSet<>();
+		Set<Integer> seenRawPlaceholders = new HashSet<>();
+
 		if (items != null)
 		{
 			for (Item item : items)
 			{
-				if (item == null || item.getId() <= 0 || item.getQuantity() <= 0)
+				if (item == null || item.getId() <= 0)
 				{
 					continue;
 				}
 				int rawId = item.getId();
+				ItemComposition rawComp = itemManager.getItemComposition(rawId);
+				boolean isPlaceholder = (rawComp != null && rawComp.getPlaceholderTemplateId() != -1)
+					|| item.getQuantity() <= 0;
+
 				int canonicalId = itemManager.canonicalize(rawId);
 				if (canonicalId <= 0)
 				{
@@ -408,18 +551,38 @@ public class BankGePriceAlertsPlugin extends Plugin
 				}
 				rawToCanonicalCache.put(rawId, canonicalId);
 				cacheItemMetadataOnClientThread(canonicalId);
-				counts.merge(canonicalId, item.getQuantity(), (a, b) -> (int) Math.min(Integer.MAX_VALUE, (long) a + b));
+
+				if (isPlaceholder)
+				{
+					seenRawPlaceholders.add(rawId);
+					placeholders.add(canonicalId);
+				}
+				else
+				{
+					counts.merge(canonicalId, item.getQuantity(), (a, b) -> (int) Math.min(Integer.MAX_VALUE, (long) a + b));
+				}
 			}
 		}
 
+		// Real stacks take precedence if another slot shares the same canonical item ID
+		placeholders.removeAll(counts.keySet());
+
+		rawPlaceholderIds.clear();
+		rawPlaceholderIds.addAll(seenRawPlaceholders);
+
 		Map<Integer, Integer> snapshot = Collections.unmodifiableMap(counts);
+		Set<Integer> placeholderSnapshot = placeholders.isEmpty()
+			? Collections.emptySet()
+			: Collections.unmodifiableSet(placeholders);
 		synchronized (stateLock)
 		{
 			bankCounts = snapshot;
+			placeholderIds = placeholderSnapshot;
 		}
 		if (activeAccountHash != -1L)
 		{
 			storage.saveBankCache(activeAccountHash, snapshot);
+			storage.savePlaceholderCache(activeAccountHash, placeholderSnapshot);
 		}
 		recomputeReportAndNotify(true);
 	}
@@ -570,24 +733,29 @@ public class BankGePriceAlertsPlugin extends Plugin
 	private void recomputeReportAndNotify(boolean allowNotifications)
 	{
 		Map<Integer, Integer> bankSnapshot;
+		Set<Integer> placeholderSnapshot;
 		Map<Integer, WikiPriceEntry> priceSnapshot;
 		List<PriceAlertRule> ruleSnapshot;
 
 		synchronized (stateLock)
 		{
 			bankSnapshot = bankCounts;
+			placeholderSnapshot = placeholderIds;
 			priceSnapshot = wikiPrices;
 			ruleSnapshot = new ArrayList<>(alertRules);
 		}
 
 		long now = System.currentTimeMillis();
+		PriceBasis basis = config.priceBasis() != null ? config.priceBasis() : PriceBasis.WIKI_MID;
 		AnalysisParams params = new AnalysisParams(
 			Math.max(1, config.minMoverPercent()),
 			Math.max(0, config.minStackValueGp()),
 			Math.max(0, config.minDailyVolume()),
+			Math.max(0, config.maxQuoteAgeHours()) * 3600L,
 			Math.max(5, config.alertCooldownMinutes()) * 60_000L,
 			now,
-			activeSortMode
+			activeSortMode,
+			basis
 		);
 
 		ItemMetadataLookup lookup = new ItemMetadataLookup()
@@ -612,6 +780,7 @@ public class BankGePriceAlertsPlugin extends Plugin
 
 		BankMarketReport report = BankMoverAnalyzer.analyze(
 			bankSnapshot,
+			placeholderSnapshot,
 			priceSnapshot,
 			ruleSnapshot,
 			lookup,
@@ -647,6 +816,7 @@ public class BankGePriceAlertsPlugin extends Plugin
 				// Re-analyze once so inCooldown reflects freshly stamped notifications in the UI
 				latestReport = BankMoverAnalyzer.analyze(
 					bankSnapshot,
+					placeholderSnapshot,
 					priceSnapshot,
 					ruleSnapshot,
 					lookup,
@@ -851,6 +1021,23 @@ public class BankGePriceAlertsPlugin extends Plugin
 		recomputeReportAndNotify(false);
 	}
 
+	public int clearAllAlerts()
+	{
+		int removed;
+		synchronized (stateLock)
+		{
+			removed = alertRules.size();
+			if (removed == 0)
+			{
+				return 0;
+			}
+			alertRules.clear();
+			storage.saveAlerts(alertRules);
+		}
+		recomputeReportAndNotify(false);
+		return removed;
+	}
+
 	public List<SearchResultItem> searchTradeableItems(String rawQuery)
 	{
 		if (rawQuery == null)
@@ -962,6 +1149,19 @@ public class BankGePriceAlertsPlugin extends Plugin
 		return rawToCanonicalCache.getOrDefault(rawItemId, rawItemId);
 	}
 
+	public boolean isPlaceholderRawItem(int rawItemId)
+	{
+		return rawPlaceholderIds.contains(rawItemId);
+	}
+
+	public boolean hasPlaceholderInBank(int canonicalItemId)
+	{
+		synchronized (stateLock)
+		{
+			return placeholderIds.contains(canonicalItemId);
+		}
+	}
+
 	@Nullable
 	public WikiPriceEntry getWikiPrice(int itemId)
 	{
@@ -1034,6 +1234,22 @@ public class BankGePriceAlertsPlugin extends Plugin
 		}
 		activeMoverFilter = filter;
 		storage.saveMoverFilter(filter);
+		notifyPanelRefresh();
+	}
+
+	public String getActiveAlertFilter()
+	{
+		return activeAlertFilter;
+	}
+
+	public void setActiveAlertFilter(String filter)
+	{
+		if (filter == null || filter.equals(activeAlertFilter))
+		{
+			return;
+		}
+		activeAlertFilter = filter;
+		storage.saveAlertFilter(filter);
 		notifyPanelRefresh();
 	}
 
