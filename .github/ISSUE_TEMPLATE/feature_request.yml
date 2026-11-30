@@ -1,0 +1,20 @@
+name: Feature request
+description: Propose a new alert type, GE tracker improvement, or bank overlay option for Bank GE Price Alerts
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Missing feature or workflow use case
+      description: Describe the price tracking, alert rule, GE offer, or bank highlight capability you want added.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Include any configuration options, price basis details, or UI expectations.
+    validations:
+      required: true

@@ -1,0 +1,56 @@
+name: Bug report
+description: Report a price alert, bank mover, GE offer monitor, highlight, or sparkline issue in Bank GE Price Alerts
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      options:
+        - Price alerts (GP / 24h % / one-shot)
+        - 24h bank movers & totals
+        - Active GE offer undercut monitor
+        - Bank highlights, placeholders & tooltips
+        - Watch tab & price trend sparkline
+        - Sidebar panel / configuration
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: RuneLite version and Bank GE Price Alerts version
+      placeholder: "e.g. RuneLite 1.13.x, Plugin Hub latest"
+    validations:
+      required: true
+
+  - type: input
+    id: item_context
+    attributes:
+      label: Affected item(s) and account mode
+      placeholder: "e.g. Abyssal whip, Standard / Ironman, Wiki Mid basis"
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the unexpected price calculation, alert trigger, highlight, or UI behavior and what you expected.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: RuneLite logs or screenshot notes
+      description: Paste any relevant lines from `~/.runelite/logs/client.log` or attach a screenshot.
+      render: text
