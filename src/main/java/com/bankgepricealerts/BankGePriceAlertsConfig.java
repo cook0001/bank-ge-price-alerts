@@ -34,6 +34,13 @@ public interface BankGePriceAlertsConfig extends Config
 	)
 	String highlightsSection = "highlightsSection";
 
+	@ConfigSection(
+		name = "GE Offers",
+		description = "Monitor active Grand Exchange offers against live Wiki instant buy/sell prices",
+		position = 3
+	)
+	String geOffersSection = "geOffersSection";
+
 	@Range(min = 5, max = 30)
 	@ConfigItem(
 		keyName = "refreshIntervalMinutes",
@@ -242,5 +249,17 @@ public interface BankGePriceAlertsConfig extends Config
 	default Color moverLossColor()
 	{
 		return new Color(235, 95, 85);
+	}
+
+	@ConfigItem(
+		keyName = "notifyGeUndercuts",
+		name = "Notify on GE undercuts",
+		description = "Send chat and desktop notifications when an active GE offer is undercut or outbid (uses alert cooldown)",
+		section = geOffersSection,
+		position = 0
+	)
+	default boolean notifyGeUndercuts()
+	{
+		return false;
 	}
 }

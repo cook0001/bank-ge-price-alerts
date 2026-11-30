@@ -5,6 +5,7 @@ import com.bankgepricealerts.BankGePriceAlertsPlugin;
 import com.bankgepricealerts.logic.BankMoverAnalyzer.BankMarketReport;
 import com.bankgepricealerts.logic.BankMoverAnalyzer.BankOverlayTag;
 import com.bankgepricealerts.logic.BankMoverAnalyzer.OverlayTagKind;
+import com.bankgepricealerts.logic.GeTaxCalculator;
 import com.bankgepricealerts.logic.GpFormat;
 import java.awt.BasicStroke;
 import java.awt.Color;
@@ -12,7 +13,9 @@ import java.awt.Font;
 import java.awt.FontMetrics;
 import java.awt.Graphics2D;
 import java.awt.Rectangle;
+import java.awt.Shape;
 import java.awt.Stroke;
+import java.util.Locale;
 import javax.inject.Inject;
 import javax.inject.Singleton;
 import net.runelite.api.Client;
@@ -124,11 +127,7 @@ public class BankPriceOverlay extends WidgetItemOverlay
 		{
 			if (showAlerts && config.highlightBuyOnPlaceholders())
 			{
-				BankOverlayTag alertTag = report.getAlertHighlights().get(canonicalId);
-				if (alertTag != null && alertTag.getKind() == OverlayTagKind.BUY_ALERT)
-				{
-					tag = alertTag;
-				}
+				tag = report.getPlaceholderBuyHighlights().get(canonicalId);
 			}
 		}
 		else
@@ -166,6 +165,14 @@ public class BankPriceOverlay extends WidgetItemOverlay
 				border = buyBorder;
 				fill = isPlaceholder ? buyPlaceholderFill : buyFill;
 				break;
+			case PCT_UP_ALERT:
+				border = sellBorder;
+				fill = sellFill;
+				break;
+			case PCT_DOWN_ALERT:
+				border = buyBorder;
+				fill = buyFill;
+				break;
 			case MOVER_GAIN:
 				border = gainBorder;
 				fill = gainFill;
@@ -194,7 +201,7 @@ public class BankPriceOverlay extends WidgetItemOverlay
 		}
 
 		String badge = tag.getBadge();
-		if (badge != null && !badge.isEmpty())
+		if (badge != null && !badge.isEmpty() && bounds.width > 6)
 		{
 			Font smallFont = FontManager.getRunescapeSmallFont();
 			graphics.setFont(smallFont);
@@ -209,40 +216,99 @@ public class BankPriceOverlay extends WidgetItemOverlay
 			graphics.setColor(BADGE_BG);
 			graphics.fillRect(pillX, pillY, pillW, pillH);
 
-			int textX = pillX + Math.max(1, (pillW - textW) / 2);
+			int textX = textW <= pillW - 2
+				? pillX + (pillW - textW) / 2
+				: pillX + 1;
 			int textY = pillY + textH;
 
+			Shape prevClip = graphics.getClip();
+			graphics.clipRect(pillX, pillY, pillW, pillH);
 			graphics.setColor(TEXT_SHADOW);
 			graphics.drawString(badge, textX + 1, textY + 1);
 			graphics.setColor(border);
 			graphics.drawString(badge, textX, textY);
+			graphics.setClip(prevClip);
 		}
 
 		if (config.showBankHoverTooltip() && !client.isMenuOpen())
 		{
 			Point mouse = client.getMouseCanvasPosition();
-			if (mouse != null && bounds.contains(mouse.getX(), mouse.getY()))
+			if (isMouseOverVisibleSlot(mouse, bounds, widget))
 			{
 				tooltipManager.add(new Tooltip(buildHoverTooltip(tag, border, isPlaceholder)));
 			}
 		}
 	}
 
+	private static boolean isMouseOverVisibleSlot(Point mouse, Rectangle bounds, Widget widget)
+	{
+		if (mouse == null)
+		{
+			return false;
+		}
+		int mx = mouse.getX();
+		int my = mouse.getY();
+		int x1 = bounds.x;
+		int y1 = bounds.y;
+		int x2 = bounds.x + bounds.width;
+		int y2 = bounds.y + bounds.height;
+
+		if (widget != null)
+		{
+			Widget parent = widget.getParent();
+			if (parent != null)
+			{
+				Rectangle parentBounds = parent.getBounds();
+				if (parentBounds != null && parentBounds.width > 0 && parentBounds.height > 0)
+				{
+					x1 = Math.max(x1, parentBounds.x);
+					y1 = Math.max(y1, parentBounds.y);
+					x2 = Math.min(x2, parentBounds.x + parentBounds.width);
+					y2 = Math.min(y2, parentBounds.y + parentBounds.height);
+				}
+			}
+		}
+		return x2 > x1 && y2 > y1 && mx >= x1 && mx < x2 && my >= y1 && my < y2;
+	}
+
 	private String buildHoverTooltip(BankOverlayTag tag, Color accent, boolean isPlaceholder)
 	{
-		StringBuilder sb = new StringBuilder(160);
+		StringBuilder sb = new StringBuilder(220);
 		String headerTag = isPlaceholder ? (tag.getBadge() + " - Placeholder") : tag.getBadge();
+		if (tag.getKind() == OverlayTagKind.PCT_UP_ALERT || tag.getKind() == OverlayTagKind.PCT_DOWN_ALERT)
+		{
+			headerTag += " Alert";
+		}
 		sb.append(ColorUtil.wrapWithColorTag("[" + headerTag + "] ", accent))
 			.append(ColorUtil.wrapWithColorTag(tag.getItemName(), Color.WHITE));
 
-		boolean isAlert = tag.getKind() == OverlayTagKind.SELL_ALERT || tag.getKind() == OverlayTagKind.BUY_ALERT;
-		if (isAlert && tag.getTargetPrice() > 0L)
+		if (tag.getKind() == OverlayTagKind.SELL_ALERT || tag.getKind() == OverlayTagKind.BUY_ALERT)
 		{
-			String op = tag.getKind() == OverlayTagKind.SELL_ALERT ? ">=" : "<=";
-			String basisTxt = tag.getPriceBasis() != null ? (" (" + tag.getPriceBasis().getDisplayName() + ")") : "";
+			if (tag.getTargetPrice() > 0L)
+			{
+				String op = tag.getKind() == OverlayTagKind.SELL_ALERT ? ">=" : "<=";
+				String basisTxt = tag.getPriceBasis() != null ? (" (" + tag.getPriceBasis().getDisplayName() + ")") : "";
+				sb.append("</br>")
+					.append(ColorUtil.wrapWithColorTag("Target: " + op + " " + GpFormat.formatGp(tag.getTargetPrice()) + " gp", accent))
+					.append(ColorUtil.wrapWithColorTag(basisTxt, TOOLTIP_MUTED));
+				if (tag.getKind() == OverlayTagKind.SELL_ALERT)
+				{
+					long netTarget = GeTaxCalculator.netSellPerItem(tag.getItemId(), tag.getTargetPrice());
+					sb.append("</br>")
+						.append(ColorUtil.wrapWithColorTag("Net at target: " + GpFormat.formatGp(netTarget) + " gp (after 2% tax)", TOOLTIP_MUTED));
+				}
+			}
+		}
+		else if (tag.getKind() == OverlayTagKind.PCT_UP_ALERT || tag.getKind() == OverlayTagKind.PCT_DOWN_ALERT)
+		{
+			boolean isUp = tag.getKind() == OverlayTagKind.PCT_UP_ALERT;
+			String op = isUp ? ">=" : "<=";
+			double signedTarget = isUp ? tag.getTargetPercent() : -tag.getTargetPercent();
 			sb.append("</br>")
-				.append(ColorUtil.wrapWithColorTag("Target: " + op + " " + GpFormat.formatGp(tag.getTargetPrice()) + " gp", accent))
-				.append(ColorUtil.wrapWithColorTag(basisTxt, TOOLTIP_MUTED));
+				.append(ColorUtil.wrapWithColorTag(
+					String.format(Locale.US, "Target: %s %s (24h)", op, GpFormat.formatSignedPercent(signedTarget)),
+					accent
+				));
 		}
 
 		sb.append("</br>")
@@ -255,6 +321,16 @@ public class BankPriceOverlay extends WidgetItemOverlay
 					"Buy: " + GpFormat.formatGp(tag.getLatestHigh()) + " | Sell: " + GpFormat.formatGp(tag.getLatestLow()),
 					TOOLTIP_MUTED
 				));
+			if (!isPlaceholder && tag.getLatestHigh() > 0L && tag.getLatestLow() > 0L)
+			{
+				long netInstantSell = GeTaxCalculator.netSellPerItem(tag.getItemId(), tag.getLatestLow());
+				long margin = GeTaxCalculator.postTaxFlipMargin(tag.getItemId(), tag.getLatestHigh(), tag.getLatestLow());
+				sb.append("</br>")
+					.append(ColorUtil.wrapWithColorTag(
+						"Net sell: " + GpFormat.formatGp(netInstantSell) + " | Margin: " + GpFormat.formatSignedGp(margin),
+						TOOLTIP_MUTED
+					));
+			}
 		}
 
 		if (isPlaceholder)

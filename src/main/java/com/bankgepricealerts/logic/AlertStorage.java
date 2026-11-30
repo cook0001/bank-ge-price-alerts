@@ -113,7 +113,7 @@ public class AlertStorage
 		try
 		{
 			int idx = Integer.parseInt(raw.trim());
-			return idx >= 0 && idx <= 2 ? idx : 0;
+			return idx >= 0 && idx <= 3 ? idx : 0;
 		}
 		catch (NumberFormatException ex)
 		{

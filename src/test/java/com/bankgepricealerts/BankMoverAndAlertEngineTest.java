@@ -107,6 +107,9 @@ public class BankMoverAndAlertEngineTest
 		assertEquals(1, report.getQualifyingGainers());
 		assertEquals(1, report.getQualifyingLosers());
 		assertEquals(0, report.getStaleSkippedCount());
+		// LOW_VOL_ID (+100k) is excluded from Movers list but counted in staleOrLowVolDelta
+		assertEquals(1, report.getStaleOrLowVolDeltaCount());
+		assertEquals(100_000L, report.getStaleOrLowVolDeltaGp());
 
 		assertEquals(FANG_ID, report.getMovers().get(0).getItemId());
 		assertEquals(WHIP_ID, report.getMovers().get(1).getItemId());
@@ -169,10 +172,12 @@ public class BankMoverAndAlertEngineTest
 		BankMarketReport report = BankMoverAnalyzer.analyze(
 			bank, Collections.emptySet(), prices, Collections.emptyList(), METADATA, params);
 
-		// Still included in Bank GE Value (+2M)
+		// Still included in Bank GE Value (+2M) and tracked in staleOrLowVolDelta
 		assertEquals(17_600_000L, report.getTotalBankGeValue());
 		// Excluded from movers and bank mover highlights
 		assertEquals(1, report.getStaleSkippedCount());
+		assertEquals(2, report.getStaleOrLowVolDeltaCount());
+		assertEquals(1_100_000L, report.getStaleOrLowVolDeltaGp());
 		assertEquals(3, report.getMovers().size());
 		assertNull(report.getMoverHighlights().get(STALE_ID));
 	}
@@ -238,6 +243,7 @@ public class BankMoverAndAlertEngineTest
 		assertNotNull(agsTag);
 		assertEquals(OverlayTagKind.BUY_ALERT, agsTag.getKind());
 		assertEquals("BUY", agsTag.getBadge());
+		assertNotNull(report.getPlaceholderBuyHighlights().get(PLACEHOLDER_AGS_ID));
 
 		// With INSTANT_EXECUTION: Whip instant-sell low is 1.64M < 1.645M, so sellHit does NOT trigger!
 		AnalysisParams execParams = new AnalysisParams(
@@ -246,5 +252,56 @@ public class BankMoverAndAlertEngineTest
 		assertEquals(0, execReport.getActiveTriggeredAlerts());
 		assertFalse(execReport.getAlertEvaluations().get(0).isTriggered());
 		assertEquals(1_640_000L, execReport.getAlertEvaluations().get(0).getCurrentPrice());
+	}
+
+	@Test
+	public void evaluatesPercentAlertsStaleGuardAndMultiRuleSameItemHighlights()
+	{
+		long cooldownMs = 30 * 60_000L;
+		Set<Integer> placeholders = new HashSet<>(Collections.singletonList(PLACEHOLDER_AGS_ID));
+
+		Map<Integer, WikiPriceEntry> prices = samplePrices();
+		long freshSec = NOW_EPOCH_SEC - 120L;
+		long staleSec = NOW_EPOCH_SEC - (30 * 3600L);
+		prices.put(PLACEHOLDER_AGS_ID, new WikiPriceEntry(PLACEHOLDER_AGS_ID, 12_000_000, 11_900_000, freshSec, freshSec, 12_000_000, 11_900_000, 50, 50));
+		prices.put(STALE_ID, new WikiPriceEntry(STALE_ID, 2_000_000, 2_000_000, staleSec, staleSec, 1_000_000, 1_000_000, 50, 50));
+
+		// Same item has BOTH SELL_ABOVE (non-bank-gated) and BUY_BELOW:
+		// alertHighlights prioritizes SELL_ABOVE, while placeholderBuyHighlights still retains BUY_BELOW!
+		PriceAlertRule agsSell = new PriceAlertRule("ags-sell", PLACEHOLDER_AGS_ID, "Armadyl godsword", AlertCondition.SELL_ABOVE, 11_000_000L, true, false, 0L);
+		PriceAlertRule agsBuy = new PriceAlertRule("ags-buy", PLACEHOLDER_AGS_ID, "Armadyl godsword", AlertCondition.BUY_BELOW, 12_500_000L, true, false, 0L);
+		// Whip is +10%, Fang is -5%
+		PriceAlertRule whipUp = new PriceAlertRule("whip-up", WHIP_ID, "Abyssal whip", AlertCondition.MOVE_UP_PCT, 1L, 8.0, true, false, true, 0L);
+		PriceAlertRule fangDown = new PriceAlertRule("fang-down", FANG_ID, "Osmumten's fang", AlertCondition.MOVE_DOWN_PCT, 1L, 5.0, true, false, false, 0L);
+		// Stale item is +100% but quote is 30h old (> 24h maxQuoteAge) so percent alert must be blocked
+		PriceAlertRule staleUp = new PriceAlertRule("stale-up", STALE_ID, "Stale rare", AlertCondition.MOVE_UP_PCT, 1L, 10.0, true, false, false, 0L);
+
+		AnalysisParams params = new AnalysisParams(
+			5.0, 100_000L, 20L, 24 * 3600L, cooldownMs, NOW_EPOCH_MS, MoverSortMode.STACK_GP_DELTA, PriceBasis.WIKI_MID);
+		BankMarketReport report = BankMoverAnalyzer.analyze(
+			sampleBank(),
+			placeholders,
+			prices,
+			Arrays.asList(agsSell, agsBuy, whipUp, fangDown, staleUp),
+			METADATA,
+			params
+		);
+
+		assertEquals(4, report.getActiveTriggeredAlerts());
+		assertEquals(OverlayTagKind.SELL_ALERT, report.getAlertHighlights().get(PLACEHOLDER_AGS_ID).getKind());
+		assertNotNull(report.getPlaceholderBuyHighlights().get(PLACEHOLDER_AGS_ID));
+		assertEquals(OverlayTagKind.BUY_ALERT, report.getPlaceholderBuyHighlights().get(PLACEHOLDER_AGS_ID).getKind());
+
+		assertEquals(OverlayTagKind.PCT_UP_ALERT, report.getAlertHighlights().get(WHIP_ID).getKind());
+		assertEquals("+10%", report.getAlertHighlights().get(WHIP_ID).getBadge());
+		assertEquals(OverlayTagKind.PCT_DOWN_ALERT, report.getAlertHighlights().get(FANG_ID).getKind());
+		assertEquals("-5%", report.getAlertHighlights().get(FANG_ID).getBadge());
+
+		AlertEvaluation staleEval = report.getAlertEvaluations().stream()
+			.filter(e -> "stale-up".equals(e.getRule().getId()))
+			.findFirst()
+			.orElseThrow(AssertionError::new);
+		assertTrue(staleEval.isStaleQuoteBlocked());
+		assertFalse(staleEval.isTriggered());
 	}
 }

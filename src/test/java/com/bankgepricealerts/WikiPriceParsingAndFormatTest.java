@@ -7,6 +7,7 @@ import com.bankgepricealerts.model.AccountMode;
 import com.bankgepricealerts.model.PriceAlertRule;
 import com.bankgepricealerts.model.PriceAlertRule.AlertCondition;
 import com.bankgepricealerts.model.PriceBasis;
+import com.bankgepricealerts.model.PriceTimeseriesPoint;
 import com.bankgepricealerts.model.WikiPriceEntry;
 import com.google.gson.Gson;
 import java.util.Arrays;
@@ -173,5 +174,41 @@ public class WikiPriceParsingAndFormatTest
 		assertTrue(AccountMode.IRONMAN.isIronman());
 		assertTrue(AccountMode.ULTIMATE_IRONMAN.isIronman());
 		assertEquals(AccountMode.STANDARD, AccountMode.fromVarbit(99));
+	}
+
+	@Test
+	public void parsesAndFiltersTimeseriesJsonAndLegacyAlerts()
+	{
+		String tsJson = "{\"data\":["
+			+ "{\"timestamp\":1000,\"avgHighPrice\":1500000,\"avgLowPrice\":1480000,\"highPriceVolume\":10,\"lowPriceVolume\":8},"
+			+ "{\"timestamp\":3000,\"avgHighPrice\":null,\"avgLowPrice\":1550000,\"highPriceVolume\":0,\"lowPriceVolume\":5},"
+			+ "{\"timestamp\":2000,\"avgHighPrice\":1520000,\"avgLowPrice\":1500000,\"highPriceVolume\":12,\"lowPriceVolume\":9},"
+			+ "{\"timestamp\":2500,\"avgHighPrice\":null,\"avgLowPrice\":null,\"highPriceVolume\":0,\"lowPriceVolume\":0}"
+			+ "]}";
+
+		List<PriceTimeseriesPoint> pts = WikiPriceClient.parseTimeseriesJson(gson, tsJson, 1500L);
+		assertEquals(2, pts.size());
+		assertEquals(2000L, pts.get(0).getTimestampSec());
+		assertEquals(1_510_000L, pts.get(0).getMid());
+		assertEquals(3000L, pts.get(1).getTimestampSec());
+		assertEquals(1_550_000L, pts.get(1).getMid());
+		assertTrue(WikiPriceClient.parseTimeseriesJson(gson, "{bad", 0L).isEmpty());
+
+		// Legacy alerts JSON without oneShot or targetPercent deserializes safely
+		String legacyJson = "[{\"id\":\"legacy-1\",\"itemId\":4151,\"itemName\":\"Abyssal whip\",\"condition\":\"SELL_ABOVE\",\"targetPrice\":1600000,\"enabled\":true,\"onlyWhenBanked\":false,\"lastTriggeredEpochMs\":0}]";
+		List<PriceAlertRule> legacy = AlertStorage.deserializeAlerts(gson, legacyJson);
+		assertEquals(1, legacy.size());
+		assertFalse(legacy.get(0).isOneShot());
+		assertEquals(0.0, legacy.get(0).getTargetPercent(), 0.001);
+
+		// Percent + oneShot rule round-trip
+		PriceAlertRule pctRule = new PriceAlertRule("pct-1", 4151, "Abyssal whip", AlertCondition.MOVE_UP_PCT, 1L, 7.5, true, true, true, 500L);
+		String pctJson = AlertStorage.serializeAlerts(gson, Arrays.asList(pctRule));
+		List<PriceAlertRule> restoredPct = AlertStorage.deserializeAlerts(gson, pctJson);
+		assertEquals(1, restoredPct.size());
+		assertEquals(AlertCondition.MOVE_UP_PCT, restoredPct.get(0).getCondition());
+		assertEquals(7.5, restoredPct.get(0).getTargetPercent(), 0.001);
+		assertTrue(restoredPct.get(0).isOneShot());
+		assertTrue(restoredPct.get(0).isOnlyWhenBanked());
 	}
 }

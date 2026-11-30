@@ -7,12 +7,21 @@ import com.bankgepricealerts.logic.BankMoverAnalyzer.AnalysisParams;
 import com.bankgepricealerts.logic.BankMoverAnalyzer.BankMarketReport;
 import com.bankgepricealerts.logic.BankMoverAnalyzer.ItemMetadataLookup;
 import com.bankgepricealerts.logic.BankMoverAnalyzer.MoverSortMode;
+import com.bankgepricealerts.logic.GeOfferAnalyzer;
+import com.bankgepricealerts.logic.GeOfferAnalyzer.GeOfferEvaluation;
+import com.bankgepricealerts.logic.GeOfferAnalyzer.GeOffersReport;
+import com.bankgepricealerts.logic.GeTaxCalculator;
 import com.bankgepricealerts.logic.GpFormat;
 import com.bankgepricealerts.logic.WikiPriceClient;
 import com.bankgepricealerts.model.AccountMode;
+import com.bankgepricealerts.model.GeOfferSnapshot;
+import com.bankgepricealerts.model.GeOfferSnapshot.OfferProgress;
+import com.bankgepricealerts.model.GeOfferSnapshot.OfferSide;
 import com.bankgepricealerts.model.PriceAlertRule;
 import com.bankgepricealerts.model.PriceAlertRule.AlertCondition;
 import com.bankgepricealerts.model.PriceBasis;
+import com.bankgepricealerts.model.PriceTimeseriesPoint;
+import com.bankgepricealerts.model.SparklineRange;
 import com.bankgepricealerts.model.WikiPriceEntry;
 import com.bankgepricealerts.overlay.BankPriceOverlay;
 import com.bankgepricealerts.ui.BankGePriceAlertsPanel;
@@ -37,6 +46,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 import javax.annotation.Nullable;
 import javax.inject.Inject;
 import javax.swing.SwingUtilities;
@@ -45,6 +55,8 @@ import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.ChatMessageType;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
+import net.runelite.api.GrandExchangeOffer;
+import net.runelite.api.GrandExchangeOfferState;
 import net.runelite.api.Item;
 import net.runelite.api.ItemComposition;
 import net.runelite.api.ItemContainer;
@@ -52,6 +64,7 @@ import net.runelite.api.MenuAction;
 import net.runelite.api.MenuEntry;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
+import net.runelite.api.events.GrandExchangeOfferChanged;
 import net.runelite.api.events.ItemContainerChanged;
 import net.runelite.api.events.MenuOpened;
 import net.runelite.api.events.VarbitChanged;
@@ -80,14 +93,17 @@ import net.runelite.http.api.item.ItemPrice;
 @Slf4j
 @PluginDescriptor(
 	name = "Bank GE Price Alerts",
-	description = "Tracks live OSRS Wiki Grand Exchange prices and 24h movers across your bank, highlights triggered targets inside your open bank, and sends optional chat and desktop alerts",
+	description = "Tracks live OSRS Wiki Grand Exchange prices and 24h movers across your bank, monitors active GE offers, highlights targets inside your open bank, and sends optional chat and desktop alerts",
 	tags = {"bank", "ge", "grand exchange", "price", "alerts", "wiki", "movers", "profit", "flipping", "watchlist", "overlay"}
 )
 public class BankGePriceAlertsPlugin extends Plugin
 {
 	private static final long MANUAL_REFRESH_COOLDOWN_MS = 60_000L;
+	private static final long TIMESERIES_TTL_MS = 5L * 60_000L;
+	private static final int MAX_TIMESERIES_CACHE = 60;
 	private static final Color CHAT_SELL_COLOR = new Color(74, 214, 124);
 	private static final Color CHAT_BUY_COLOR = new Color(77, 168, 255);
+	private static final Color CHAT_WARN_COLOR = new Color(238, 185, 68);
 
 	@Inject
 	private Client client;
@@ -126,6 +142,7 @@ public class BankGePriceAlertsPlugin extends Plugin
 	private BankPriceOverlay bankPriceOverlay;
 
 	private final Object stateLock = new Object();
+	private final Object timeseriesLock = new Object();
 	private final Map<Integer, String> itemNameCache = new ConcurrentHashMap<>();
 	private final Map<Integer, Integer> highAlchCache = new ConcurrentHashMap<>();
 	private final Map<Integer, Integer> rawToCanonicalCache = new ConcurrentHashMap<>();
@@ -133,11 +150,24 @@ public class BankGePriceAlertsPlugin extends Plugin
 	private final AtomicBoolean fetchInProgress = new AtomicBoolean(false);
 
 	private final List<PriceAlertRule> alertRules = new ArrayList<>();
+	private final Map<Integer, GeOfferSnapshot> geOfferSlots = new LinkedHashMap<>();
+	private final Map<String, Long> geUndercutNotifiedMs = new HashMap<>();
 	private Map<Integer, Integer> bankCounts = Collections.emptyMap();
 	private Set<Integer> placeholderIds = Collections.emptySet();
 	private Map<Integer, WikiPriceEntry> wikiPrices = Collections.emptyMap();
 
+	private final Map<String, CachedTimeseries> timeseriesCache = new LinkedHashMap<String, CachedTimeseries>(16, 0.75f, true)
+	{
+		@Override
+		protected boolean removeEldestEntry(Map.Entry<String, CachedTimeseries> eldest)
+		{
+			return size() > MAX_TIMESERIES_CACHE;
+		}
+	};
+	private final Map<String, List<BiConsumer<List<PriceTimeseriesPoint>, String>>> inFlightTimeseries = new HashMap<>();
+
 	private volatile BankMarketReport latestReport = BankMarketReport.empty();
+	private volatile GeOffersReport latestGeReport = GeOffersReport.empty();
 	private volatile AccountMode accountMode = AccountMode.STANDARD;
 	private volatile long activeAccountHash = -1L;
 	private volatile long lastPriceUpdateEpochMs = 0L;
@@ -163,6 +193,13 @@ public class BankGePriceAlertsPlugin extends Plugin
 		int bankQuantity;
 	}
 
+	@Value
+	private static class CachedTimeseries
+	{
+		long fetchedAtMs;
+		List<PriceTimeseriesPoint> points;
+	}
+
 	@Provides
 	BankGePriceAlertsConfig provideConfig(ConfigManager configManager)
 	{
@@ -176,9 +213,16 @@ public class BankGePriceAlertsPlugin extends Plugin
 		{
 			alertRules.clear();
 			alertRules.addAll(storage.loadAlerts());
+			geOfferSlots.clear();
+			geUndercutNotifiedMs.clear();
 			bankCounts = Collections.emptyMap();
 			placeholderIds = Collections.emptySet();
 			wikiPrices = Collections.emptyMap();
+		}
+		synchronized (timeseriesLock)
+		{
+			timeseriesCache.clear();
+			inFlightTimeseries.clear();
 		}
 		rawPlaceholderIds.clear();
 
@@ -192,6 +236,7 @@ public class BankGePriceAlertsPlugin extends Plugin
 		lastManualRefreshEpochMs = 0L;
 		lastErrorMessage = null;
 		latestReport = BankMarketReport.empty();
+		latestGeReport = GeOffersReport.empty();
 
 		bankPriceOverlay.refreshCachedColors();
 		overlayManager.add(bankPriceOverlay);
@@ -218,7 +263,7 @@ public class BankGePriceAlertsPlugin extends Plugin
 		{
 			if (client.getGameState() == GameState.LOGGED_IN)
 			{
-				refreshAccountStateOnClientThread();
+				refreshGeOffersOnClientThread(false);
 				ItemContainer bank = client.getItemContainer(InventoryID.BANK);
 				if (bank != null)
 				{
@@ -226,7 +271,11 @@ public class BankGePriceAlertsPlugin extends Plugin
 				}
 				else
 				{
-					resolveMetadataAndRecomputeOnClientThread();
+					boolean recomputed = refreshAccountStateOnClientThread();
+					if (!recomputed)
+					{
+						resolveMetadataAndRecomputeOnClientThread();
+					}
 				}
 			}
 			else
@@ -265,15 +314,23 @@ public class BankGePriceAlertsPlugin extends Plugin
 		synchronized (stateLock)
 		{
 			alertRules.clear();
+			geOfferSlots.clear();
+			geUndercutNotifiedMs.clear();
 			bankCounts = Collections.emptyMap();
 			placeholderIds = Collections.emptySet();
 			wikiPrices = Collections.emptyMap();
+		}
+		synchronized (timeseriesLock)
+		{
+			timeseriesCache.clear();
+			inFlightTimeseries.clear();
 		}
 		itemNameCache.clear();
 		highAlchCache.clear();
 		rawToCanonicalCache.clear();
 		rawPlaceholderIds.clear();
 		latestReport = BankMarketReport.empty();
+		latestGeReport = GeOffersReport.empty();
 		activeAccountHash = -1L;
 		accountMode = AccountMode.STANDARD;
 		lastErrorMessage = null;
@@ -289,20 +346,31 @@ public class BankGePriceAlertsPlugin extends Plugin
 			boolean hadState = activeAccountHash != -1L;
 			activeAccountHash = -1L;
 			accountMode = AccountMode.STANDARD;
-			if (hadState)
+			synchronized (stateLock)
 			{
-				synchronized (stateLock)
+				geOfferSlots.clear();
+				geUndercutNotifiedMs.clear();
+				if (hadState)
 				{
 					bankCounts = Collections.emptyMap();
 					placeholderIds = Collections.emptySet();
 				}
+			}
+			latestGeReport = GeOffersReport.empty();
+			if (hadState)
+			{
 				rawPlaceholderIds.clear();
 				recomputeReportAndNotify(false);
+			}
+			else
+			{
+				notifyPanelRefresh();
 			}
 		}
 		else if (state == GameState.LOGGED_IN)
 		{
 			refreshAccountStateOnClientThread();
+			refreshGeOffersOnClientThread(false);
 		}
 	}
 
@@ -317,6 +385,7 @@ public class BankGePriceAlertsPlugin extends Plugin
 		if (hash != -1L && hash != activeAccountHash)
 		{
 			refreshAccountStateOnClientThread();
+			refreshGeOffersOnClientThread(false);
 		}
 	}
 
@@ -346,6 +415,27 @@ public class BankGePriceAlertsPlugin extends Plugin
 		{
 			captureBankContainerOnClientThread(container);
 		}
+	}
+
+	@Subscribe
+	public void onGrandExchangeOfferChanged(GrandExchangeOfferChanged event)
+	{
+		int slot = event.getSlot();
+		GrandExchangeOffer offer = event.getOffer();
+		GeOfferSnapshot snapshot = toOfferSnapshotOnClientThread(slot, offer);
+		synchronized (stateLock)
+		{
+			if (snapshot == null)
+			{
+				geOfferSlots.remove(slot);
+			}
+			else
+			{
+				geOfferSlots.put(slot, snapshot);
+			}
+			pruneGeNotifiedLocked();
+		}
+		recomputeGeOffersAndNotify(true);
 	}
 
 	@Subscribe
@@ -433,7 +523,8 @@ public class BankGePriceAlertsPlugin extends Plugin
 
 		final int targetItemId = canonicalId;
 		final String targetItemName = itemName;
-		client.getMenu().createMenuEntry(-1)
+		int insertIndex = Math.min(1, entries.length);
+		client.getMenu().createMenuEntry(insertIndex)
 			.setOption("Set GE alert")
 			.setTarget(bankSlotEntry.getTarget())
 			.setType(MenuAction.RUNELITE)
@@ -479,6 +570,10 @@ public class BankGePriceAlertsPlugin extends Plugin
 			bankPriceOverlay.refreshCachedColors();
 			return;
 		}
+		if ("alertCooldownMinutes".equals(key) || "notifyGeUndercuts".equals(key))
+		{
+			recomputeGeOffersAndNotify(false);
+		}
 		if ("minMoverPercent".equals(key) || "minStackValueGp".equals(key)
 			|| "minDailyVolume".equals(key) || "maxQuoteAgeHours".equals(key)
 			|| "alertCooldownMinutes".equals(key) || "priceBasis".equals(key)
@@ -489,7 +584,7 @@ public class BankGePriceAlertsPlugin extends Plugin
 		}
 	}
 
-	private void refreshAccountStateOnClientThread()
+	private boolean refreshAccountStateOnClientThread()
 	{
 		accountMode = AccountMode.fromVarbit(client.getVarbitValue(VarbitID.IRONMAN));
 		long hash = client.getAccountHash();
@@ -510,11 +605,113 @@ public class BankGePriceAlertsPlugin extends Plugin
 			}
 			rawPlaceholderIds.clear();
 			resolveMetadataAndRecomputeOnClientThread();
+			return true;
 		}
-		else
+		notifyPanelRefresh();
+		return false;
+	}
+
+	private void refreshGeOffersOnClientThread(boolean allowNotifications)
+	{
+		if (client.getGameState() != GameState.LOGGED_IN)
 		{
-			notifyPanelRefresh();
+			return;
 		}
+		GrandExchangeOffer[] offers = client.getGrandExchangeOffers();
+		Map<Integer, GeOfferSnapshot> rebuilt = new LinkedHashMap<>();
+		if (offers != null)
+		{
+			for (int slot = 0; slot < offers.length; slot++)
+			{
+				GeOfferSnapshot snapshot = toOfferSnapshotOnClientThread(slot, offers[slot]);
+				if (snapshot != null)
+				{
+					rebuilt.put(slot, snapshot);
+				}
+			}
+		}
+		synchronized (stateLock)
+		{
+			geOfferSlots.clear();
+			geOfferSlots.putAll(rebuilt);
+			pruneGeNotifiedLocked();
+		}
+		recomputeGeOffersAndNotify(allowNotifications);
+	}
+
+	@Nullable
+	private GeOfferSnapshot toOfferSnapshotOnClientThread(int slot, @Nullable GrandExchangeOffer offer)
+	{
+		if (offer == null || offer.getItemId() <= 0)
+		{
+			return null;
+		}
+		GrandExchangeOfferState state = offer.getState();
+		if (state == null
+			|| state == GrandExchangeOfferState.EMPTY
+			|| state == GrandExchangeOfferState.CANCELLED_BUY
+			|| state == GrandExchangeOfferState.CANCELLED_SELL)
+		{
+			return null;
+		}
+
+		OfferSide side;
+		OfferProgress progress;
+		switch (state)
+		{
+			case BUYING:
+				side = OfferSide.BUY;
+				progress = OfferProgress.ACTIVE;
+				break;
+			case BOUGHT:
+				side = OfferSide.BUY;
+				progress = OfferProgress.COMPLETED;
+				break;
+			case SELLING:
+				side = OfferSide.SELL;
+				progress = OfferProgress.ACTIVE;
+				break;
+			case SOLD:
+				side = OfferSide.SELL;
+				progress = OfferProgress.COMPLETED;
+				break;
+			default:
+				return null;
+		}
+
+		int canonicalId = itemManager.canonicalize(offer.getItemId());
+		if (canonicalId <= 0)
+		{
+			return null;
+		}
+		cacheItemMetadataOnClientThread(canonicalId);
+		String itemName = itemNameCache.getOrDefault(canonicalId, "Item #" + canonicalId);
+
+		return new GeOfferSnapshot(
+			slot,
+			canonicalId,
+			itemName,
+			side,
+			progress,
+			Math.max(0L, offer.getPrice()),
+			Math.max(0, offer.getQuantitySold()),
+			Math.max(0, offer.getTotalQuantity()),
+			Math.max(0L, offer.getSpent())
+		);
+	}
+
+	private void pruneGeNotifiedLocked()
+	{
+		if (geUndercutNotifiedMs.isEmpty())
+		{
+			return;
+		}
+		Set<String> activeKeys = new HashSet<>(geOfferSlots.size() * 2);
+		for (GeOfferSnapshot snap : geOfferSlots.values())
+		{
+			activeKeys.add(snap.getOfferKey());
+		}
+		geUndercutNotifiedMs.keySet().retainAll(activeKeys);
 	}
 
 	private void captureBankContainerOnClientThread(ItemContainer bankContainer)
@@ -593,6 +790,7 @@ public class BankGePriceAlertsPlugin extends Plugin
 		synchronized (stateLock)
 		{
 			neededIds.addAll(bankCounts.keySet());
+			neededIds.addAll(placeholderIds);
 			for (PriceAlertRule rule : alertRules)
 			{
 				neededIds.add(rule.getItemId());
@@ -696,6 +894,7 @@ public class BankGePriceAlertsPlugin extends Plugin
 			lastPriceUpdateEpochMs = System.currentTimeMillis();
 			lastErrorMessage = null;
 			recomputeReportAndNotify(true);
+			recomputeGeOffersAndNotify(true);
 			if (manual && panel != null)
 			{
 				final int count = fetched.size();
@@ -728,6 +927,90 @@ public class BankGePriceAlertsPlugin extends Plugin
 			fetchInProgress.set(false);
 			notifyPanelRefresh();
 		}
+	}
+
+	public void requestTimeseries(
+		int itemId,
+		SparklineRange range,
+		BiConsumer<List<PriceTimeseriesPoint>, String> callback)
+	{
+		if (itemId <= 0 || range == null || callback == null)
+		{
+			return;
+		}
+		String key = itemId + ":" + range.name();
+		long now = System.currentTimeMillis();
+
+		synchronized (timeseriesLock)
+		{
+			CachedTimeseries cached = timeseriesCache.get(key);
+			if (cached != null && (now - cached.getFetchedAtMs()) < TIMESERIES_TTL_MS)
+			{
+				List<PriceTimeseriesPoint> points = cached.getPoints();
+				SwingUtilities.invokeLater(() -> callback.accept(points, null));
+				return;
+			}
+			List<BiConsumer<List<PriceTimeseriesPoint>, String>> waiters = inFlightTimeseries.get(key);
+			if (waiters != null)
+			{
+				waiters.add(callback);
+				return;
+			}
+			waiters = new ArrayList<>();
+			waiters.add(callback);
+			inFlightTimeseries.put(key, waiters);
+		}
+
+		if (scheduler == null || scheduler.isShutdown())
+		{
+			deliverTimeseriesResult(key, Collections.emptyList(), "Poller inactive");
+			return;
+		}
+
+		scheduler.execute(() ->
+		{
+			try
+			{
+				List<PriceTimeseriesPoint> pts = wikiPriceClient.fetchTimeseries(
+					itemId,
+					range,
+					System.currentTimeMillis() / 1000L
+				);
+				synchronized (timeseriesLock)
+				{
+					timeseriesCache.put(key, new CachedTimeseries(System.currentTimeMillis(), pts));
+				}
+				deliverTimeseriesResult(key, pts, null);
+			}
+			catch (IOException ex)
+			{
+				log.debug("Failed to fetch Wiki timeseries for {} ({})", itemId, range, ex);
+				deliverTimeseriesResult(key, Collections.emptyList(), "Trend unavailable");
+			}
+		});
+	}
+
+	private void deliverTimeseriesResult(
+		String key,
+		List<PriceTimeseriesPoint> points,
+		@Nullable String error)
+	{
+		List<BiConsumer<List<PriceTimeseriesPoint>, String>> callbacks;
+		synchronized (timeseriesLock)
+		{
+			callbacks = inFlightTimeseries.remove(key);
+		}
+		if (callbacks == null || callbacks.isEmpty())
+		{
+			return;
+		}
+		SwingUtilities.invokeLater(() ->
+		{
+			for (BiConsumer<List<PriceTimeseriesPoint>, String> cb : callbacks)
+			{
+				cb.accept(points, error);
+			}
+		});
 	}
 
 	private void recomputeReportAndNotify(boolean allowNotifications)
@@ -788,7 +1071,7 @@ public class BankGePriceAlertsPlugin extends Plugin
 		);
 		latestReport = report;
 
-		if (allowNotifications && report.isPricesLoaded())
+		if (allowNotifications && report.isPricesLoaded() && client.getGameState() == GameState.LOGGED_IN)
 		{
 			List<AlertEvaluation> toFire = new ArrayList<>();
 			boolean rulesModified = false;
@@ -799,21 +1082,29 @@ public class BankGePriceAlertsPlugin extends Plugin
 				{
 					if (eval.shouldNotifyNow())
 					{
-						eval.getRule().setLastTriggeredEpochMs(now);
-						toFire.add(eval);
-						rulesModified = true;
+						PriceAlertRule liveRule = findRuleLocked(eval.getRule().getId());
+						if (liveRule != null)
+						{
+							liveRule.setLastTriggeredEpochMs(now);
+							if (liveRule.isOneShot())
+							{
+								liveRule.setEnabled(false);
+							}
+							toFire.add(eval);
+							rulesModified = true;
+						}
 					}
 				}
 				if (rulesModified)
 				{
 					storage.saveAlerts(alertRules);
+					ruleSnapshot = new ArrayList<>(alertRules);
 				}
 			}
 
 			if (!toFire.isEmpty())
 			{
 				dispatchNotifications(toFire);
-				// Re-analyze once so inCooldown reflects freshly stamped notifications in the UI
 				latestReport = BankMoverAnalyzer.analyze(
 					bankSnapshot,
 					placeholderSnapshot,
@@ -828,35 +1119,145 @@ public class BankGePriceAlertsPlugin extends Plugin
 		notifyPanelRefresh();
 	}
 
+	private void recomputeGeOffersAndNotify(boolean allowNotifications)
+	{
+		List<GeOfferSnapshot> offerSnapshot;
+		Map<Integer, WikiPriceEntry> priceSnapshot;
+		Map<String, Long> notifiedSnapshot;
+
+		synchronized (stateLock)
+		{
+			offerSnapshot = new ArrayList<>(geOfferSlots.values());
+			priceSnapshot = wikiPrices;
+			notifiedSnapshot = new HashMap<>(geUndercutNotifiedMs);
+		}
+
+		long now = System.currentTimeMillis();
+		long cooldownMs = Math.max(5, config.alertCooldownMinutes()) * 60_000L;
+		GeOffersReport report = GeOfferAnalyzer.analyze(
+			offerSnapshot,
+			priceSnapshot,
+			now,
+			cooldownMs,
+			notifiedSnapshot
+		);
+		latestGeReport = report;
+
+		if (allowNotifications
+			&& config.notifyGeUndercuts()
+			&& !priceSnapshot.isEmpty()
+			&& client.getGameState() == GameState.LOGGED_IN)
+		{
+			List<GeOfferEvaluation> toNotify = new ArrayList<>();
+			synchronized (stateLock)
+			{
+				for (GeOfferEvaluation eval : report.getEvaluations())
+				{
+					if (eval.isShouldNotifyNow())
+					{
+						geUndercutNotifiedMs.put(eval.getOffer().getOfferKey(), now);
+						toNotify.add(eval);
+					}
+				}
+				notifiedSnapshot = new HashMap<>(geUndercutNotifiedMs);
+			}
+			if (!toNotify.isEmpty())
+			{
+				dispatchGeUndercutNotifications(toNotify);
+				latestGeReport = GeOfferAnalyzer.analyze(
+					offerSnapshot,
+					priceSnapshot,
+					now,
+					cooldownMs,
+					notifiedSnapshot
+				);
+			}
+		}
+
+		notifyPanelRefresh();
+	}
+
 	private void dispatchNotifications(List<AlertEvaluation> triggered)
 	{
 		boolean sendChat = config.notifyChat();
 		for (AlertEvaluation eval : triggered)
 		{
 			PriceAlertRule rule = eval.getRule();
-			boolean isSell = rule.getCondition() == AlertCondition.SELL_ABOVE;
-			String comparator = isSell ? ">=" : "<=";
-			String tag = isSell ? "SELL" : "BUY";
+			AlertCondition cond = rule.getCondition();
+			String oneShotSuffix = rule.isOneShot() ? " [one-shot paused]" : "";
 			String bankPart = eval.getBankQuantity() > 0
 				? " (" + String.format(Locale.US, "%,d", eval.getBankQuantity()) + " banked)"
 				: "";
 
-			String plainMsg = String.format(
-				Locale.US,
-				"GE %s alert: %s is %s gp (target %s %s gp)%s",
-				tag,
-				rule.getItemName(),
-				GpFormat.formatGp(eval.getCurrentPrice()),
-				comparator,
-				GpFormat.formatGp(rule.getTargetPrice()),
-				bankPart
-			);
+			String plainMsg;
+			String chatMsg;
 
-			notifier.notify(config.desktopNotification(), plainMsg);
-
-			if (sendChat && client.getGameState() == GameState.LOGGED_IN)
+			if (cond.isPercentCondition())
 			{
-				String formatted = new ChatMessageBuilder()
+				boolean isUp = cond == AlertCondition.MOVE_UP_PCT;
+				String tag = isUp ? "24H UP" : "24H DOWN";
+				String comparator = isUp ? ">=" : "<=";
+				double signedTarget = isUp ? rule.getTargetPercent() : -rule.getTargetPercent();
+				String currentPctTxt = GpFormat.formatSignedPercent(eval.getCurrentChangePercent());
+				String targetPctTxt = GpFormat.formatSignedPercent(signedTarget);
+				String priceTxt = eval.getCurrentPrice() > 0L
+					? " @ " + GpFormat.formatGp(eval.getCurrentPrice()) + " gp"
+					: "";
+
+				plainMsg = String.format(
+					Locale.US,
+					"GE %s alert: %s is %s (target %s %s)%s%s%s",
+					tag,
+					rule.getItemName(),
+					currentPctTxt,
+					comparator,
+					targetPctTxt,
+					priceTxt,
+					bankPart,
+					oneShotSuffix
+				);
+
+				chatMsg = new ChatMessageBuilder()
+					.append(isUp ? CHAT_SELL_COLOR : CHAT_BUY_COLOR, "[GE " + tag + "] ")
+					.append(ChatColorType.HIGHLIGHT)
+					.append(rule.getItemName())
+					.append(ChatColorType.NORMAL)
+					.append(" is ")
+					.append(ChatColorType.HIGHLIGHT)
+					.append(currentPctTxt)
+					.append(ChatColorType.NORMAL)
+					.append(" (target " + comparator + " " + targetPctTxt + ")" + priceTxt + bankPart + oneShotSuffix)
+					.build();
+			}
+			else
+			{
+				boolean isSell = cond == AlertCondition.SELL_ABOVE;
+				String comparator = isSell ? ">=" : "<=";
+				String tag = isSell ? "SELL" : "BUY";
+				String taxNote = "";
+				if (isSell)
+				{
+					long netUnit = GeTaxCalculator.netSellPerItem(rule.getItemId(), eval.getCurrentPrice());
+					if (netUnit > 0L && netUnit < eval.getCurrentPrice())
+					{
+						taxNote = " [net " + GpFormat.formatGp(netUnit) + " gp]";
+					}
+				}
+
+				plainMsg = String.format(
+					Locale.US,
+					"GE %s alert: %s is %s gp (target %s %s gp)%s%s%s",
+					tag,
+					rule.getItemName(),
+					GpFormat.formatGp(eval.getCurrentPrice()),
+					comparator,
+					GpFormat.formatGp(rule.getTargetPrice()),
+					taxNote,
+					bankPart,
+					oneShotSuffix
+				);
+
+				chatMsg = new ChatMessageBuilder()
 					.append(isSell ? CHAT_SELL_COLOR : CHAT_BUY_COLOR, "[GE " + tag + "] ")
 					.append(ChatColorType.HIGHLIGHT)
 					.append(rule.getItemName())
@@ -865,7 +1266,57 @@ public class BankGePriceAlertsPlugin extends Plugin
 					.append(ChatColorType.HIGHLIGHT)
 					.append(GpFormat.formatGp(eval.getCurrentPrice()) + " gp")
 					.append(ChatColorType.NORMAL)
-					.append(" (target " + comparator + " " + GpFormat.formatGp(rule.getTargetPrice()) + " gp)" + bankPart)
+					.append(" (target " + comparator + " " + GpFormat.formatGp(rule.getTargetPrice()) + " gp)" + taxNote + bankPart + oneShotSuffix)
+					.build();
+			}
+
+			notifier.notify(config.desktopNotification(), plainMsg);
+
+			if (sendChat && client.getGameState() == GameState.LOGGED_IN)
+			{
+				chatMessageManager.queue(QueuedMessage.builder()
+					.type(ChatMessageType.CONSOLE)
+					.runeLiteFormattedMessage(chatMsg)
+					.build());
+			}
+		}
+	}
+
+	private void dispatchGeUndercutNotifications(List<GeOfferEvaluation> flagged)
+	{
+		boolean sendChat = config.notifyChat();
+		for (GeOfferEvaluation eval : flagged)
+		{
+			GeOfferSnapshot offer = eval.getOffer();
+			boolean isSell = offer.getSide() == OfferSide.SELL;
+			String statusWord = isSell ? "undercut" : "outbid";
+			long refPrice = isSell ? eval.getWikiHigh() : eval.getWikiLow();
+
+			String plainMsg = String.format(
+				Locale.US,
+				"GE offer %s: %s listed at %s gp (Wiki %s: %s gp, gap %s gp)",
+				statusWord,
+				offer.getItemName(),
+				GpFormat.formatGp(offer.getOfferPrice()),
+				isSell ? "instant buy" : "instant sell",
+				GpFormat.formatGp(refPrice),
+				GpFormat.formatGp(eval.getGapGp())
+			);
+
+			notifier.notify(config.desktopNotification(), plainMsg);
+
+			if (sendChat && client.getGameState() == GameState.LOGGED_IN)
+			{
+				String formatted = new ChatMessageBuilder()
+					.append(CHAT_WARN_COLOR, "[GE " + statusWord.toUpperCase(Locale.ROOT) + "] ")
+					.append(ChatColorType.HIGHLIGHT)
+					.append(offer.getItemName())
+					.append(ChatColorType.NORMAL)
+					.append(" at " + GpFormat.formatGp(offer.getOfferPrice()) + " gp (Wiki ")
+					.append(ChatColorType.HIGHLIGHT)
+					.append(GpFormat.formatGp(refPrice) + " gp")
+					.append(ChatColorType.NORMAL)
+					.append(", gap " + GpFormat.formatGp(eval.getGapGp()) + " gp)")
 					.build();
 
 				chatMessageManager.queue(QueuedMessage.builder()
@@ -882,7 +1333,9 @@ public class BankGePriceAlertsPlugin extends Plugin
 		String itemName,
 		AlertCondition condition,
 		long targetPrice,
-		boolean onlyWhenBanked)
+		double targetPercent,
+		boolean onlyWhenBanked,
+		boolean oneShot)
 	{
 		PriceAlertRule saved;
 		synchronized (stateLock)
@@ -891,8 +1344,9 @@ public class BankGePriceAlertsPlugin extends Plugin
 			if (existing != null)
 			{
 				boolean resetCooldown = existing.getCondition() != condition
-					|| existing.getTargetPrice() != targetPrice
-					|| existing.getItemId() != itemId;
+					|| existing.getItemId() != itemId
+					|| (!condition.isPercentCondition() && existing.getTargetPrice() != targetPrice)
+					|| (condition.isPercentCondition() && Double.compare(existing.getTargetPercent(), targetPercent) != 0);
 				alertRules.remove(existing);
 				saved = new PriceAlertRule(
 					existing.getId(),
@@ -900,8 +1354,10 @@ public class BankGePriceAlertsPlugin extends Plugin
 					itemName,
 					condition,
 					targetPrice,
+					targetPercent,
 					existing.isEnabled(),
 					onlyWhenBanked,
+					oneShot,
 					resetCooldown ? 0L : existing.getLastTriggeredEpochMs()
 				);
 				alertRules.add(saved);
@@ -914,8 +1370,10 @@ public class BankGePriceAlertsPlugin extends Plugin
 					itemName,
 					condition,
 					targetPrice,
+					targetPercent,
 					true,
 					onlyWhenBanked,
+					oneShot,
 					0L
 				);
 				alertRules.add(saved);
@@ -936,19 +1394,22 @@ public class BankGePriceAlertsPlugin extends Plugin
 		return saved;
 	}
 
-	public void toggleAlertEnabled(String ruleId)
+	public boolean toggleAlertEnabled(String ruleId)
 	{
+		boolean newState;
 		synchronized (stateLock)
 		{
 			PriceAlertRule rule = findRuleLocked(ruleId);
 			if (rule == null)
 			{
-				return;
+				return false;
 			}
-			rule.setEnabled(!rule.isEnabled());
+			newState = !rule.isEnabled();
+			rule.setEnabled(newState);
 			storage.saveAlerts(alertRules);
 		}
 		recomputeReportAndNotify(false);
+		return newState;
 	}
 
 	public void snoozeAlert(String ruleId)
@@ -1036,6 +1497,26 @@ public class BankGePriceAlertsPlugin extends Plugin
 		}
 		recomputeReportAndNotify(false);
 		return removed;
+	}
+
+	public List<PriceAlertRule> getRulesForItem(int itemId)
+	{
+		if (itemId <= 0)
+		{
+			return Collections.emptyList();
+		}
+		List<PriceAlertRule> matches = new ArrayList<>();
+		synchronized (stateLock)
+		{
+			for (PriceAlertRule rule : alertRules)
+			{
+				if (rule.getItemId() == itemId)
+				{
+					matches.add(rule);
+				}
+			}
+		}
+		return Collections.unmodifiableList(matches);
 	}
 
 	public List<SearchResultItem> searchTradeableItems(String rawQuery)
@@ -1184,6 +1665,11 @@ public class BankGePriceAlertsPlugin extends Plugin
 		return latestReport;
 	}
 
+	public GeOffersReport getLatestGeReport()
+	{
+		return latestGeReport;
+	}
+
 	public AccountMode getAccountMode()
 	{
 		return accountMode;
@@ -1260,7 +1746,7 @@ public class BankGePriceAlertsPlugin extends Plugin
 
 	public void setSavedSelectedTab(int tabIndex)
 	{
-		int clamped = Math.max(0, Math.min(2, tabIndex));
+		int clamped = Math.max(0, Math.min(3, tabIndex));
 		savedSelectedTab = clamped;
 		storage.saveSelectedTab(clamped);
 	}

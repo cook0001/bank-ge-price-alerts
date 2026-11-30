@@ -6,9 +6,15 @@ import com.bankgepricealerts.BankGePriceAlertsPlugin.SearchResultItem;
 import com.bankgepricealerts.logic.BankMoverAnalyzer.AlertEvaluation;
 import com.bankgepricealerts.logic.BankMoverAnalyzer.BankMarketReport;
 import com.bankgepricealerts.logic.BankMoverAnalyzer.MoverSortMode;
+import com.bankgepricealerts.logic.GeOfferAnalyzer.GeOfferEvaluation;
+import com.bankgepricealerts.logic.GeOfferAnalyzer.GeOffersReport;
+import com.bankgepricealerts.logic.GeOfferAnalyzer.OfferStatus;
+import com.bankgepricealerts.logic.GeTaxCalculator;
 import com.bankgepricealerts.logic.GpFormat;
 import com.bankgepricealerts.model.AccountMode;
 import com.bankgepricealerts.model.BankMoverItem;
+import com.bankgepricealerts.model.GeOfferSnapshot;
+import com.bankgepricealerts.model.GeOfferSnapshot.OfferSide;
 import com.bankgepricealerts.model.PriceAlertRule;
 import com.bankgepricealerts.model.PriceAlertRule.AlertCondition;
 import com.bankgepricealerts.model.PriceBasis;
@@ -25,13 +31,16 @@ import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.GridLayout;
 import java.awt.Image;
+import java.awt.Insets;
 import java.awt.RenderingHints;
 import java.awt.Toolkit;
 import java.awt.datatransfer.StringSelection;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import javax.annotation.Nullable;
 import javax.swing.BorderFactory;
 import javax.swing.Box;
@@ -62,8 +71,10 @@ public class BankGePriceAlertsPanel extends PluginPanel
 {
 	private static final int TAB_ALERTS = 0;
 	private static final int TAB_MOVERS = 1;
-	private static final int TAB_WATCH = 2;
+	private static final int TAB_GE_OFFERS = 2;
+	private static final int TAB_WATCH = 3;
 	private static final int MAX_VISIBLE_MOVERS = 80;
+	private static final int MAX_ICON_CACHE = 200;
 
 	private static final Color SURFACE_BG = ColorScheme.DARKER_GRAY_COLOR;
 	private static final Color CARD_BG = new Color(36, 36, 40);
@@ -83,8 +94,20 @@ public class BankGePriceAlertsPanel extends PluginPanel
 	private final BankGePriceAlertsPlugin plugin;
 	private final ItemManager itemManager;
 
+	private final Map<String, ImageIcon> scaledIconCache = new LinkedHashMap<String, ImageIcon>(64, 0.75f, true)
+	{
+		@Override
+		protected boolean removeEldestEntry(Map.Entry<String, ImageIcon> eldest)
+		{
+			return size() > MAX_ICON_CACHE;
+		}
+	};
+
 	private int selectedTab;
 	private boolean disposed = false;
+	private boolean alertsDirty = true;
+	private boolean moversDirty = true;
+	private boolean geOffersDirty = true;
 
 	// Header widgets
 	private final JLabel headerDeltaPill = new JLabel("Open Bank");
@@ -92,6 +115,7 @@ public class BankGePriceAlertsPanel extends PluginPanel
 	private final JButton refreshBtn = createCompactButton("Refresh", BTN_BG, TEXT_PRIMARY);
 	private final JButton alertsTabBtn = createTabButton("Alerts");
 	private final JButton moversTabBtn = createTabButton("Movers");
+	private final JButton geOffersTabBtn = createTabButton("GE Offers");
 	private final JButton watchTabBtn = createTabButton("Watch");
 	private final JLabel statusBar = new JLabel("Ready");
 
@@ -119,6 +143,15 @@ public class BankGePriceAlertsPanel extends PluginPanel
 	private final PlaceholderTextField moverSearchField = new PlaceholderTextField("Filter banked items...");
 	private boolean updatingSortCombo = false;
 
+	// GE Offers tab
+	private final JPanel geOffersTabRoot = new JPanel(new BorderLayout(0, 6));
+	private final ViewportWidthPanel geOffersListPanel = new ViewportWidthPanel();
+	private final JScrollPane geOffersScroll = createCleanScrollPane(geOffersListPanel);
+	private final JLabel geActiveCountLabel = new JLabel("0");
+	private final JLabel geFlaggedCountLabel = new JLabel("0");
+	private final JLabel geCompletedCountLabel = new JLabel("0");
+	private final JLabel geIronmanNoticeLabel = new JLabel();
+
 	// Watch (Add / Edit) tab
 	private final ViewportWidthPanel watchTabPanel = new ViewportWidthPanel();
 	private final JScrollPane watchScroll = createCleanScrollPane(watchTabPanel);
@@ -131,11 +164,20 @@ public class BankGePriceAlertsPanel extends PluginPanel
 	private final JLabel selectedNameLabel = new JLabel("No item selected");
 	private final JLabel selectedPriceLabel = new JLabel("Search above or click + Alert on a bank mover");
 	private final JLabel selectedSpreadLabel = new JLabel(" ");
+	private final JLabel selectedMarginLabel = new JLabel(" ");
+	private final PriceSparklineComponent sparklineComponent = new PriceSparklineComponent();
+	private final ViewportWidthPanel existingItemRulesPanel = new ViewportWidthPanel();
 	private final JButton sellAboveBtn = createCompactButton("Sell Above", TAB_ACTIVE_BG, ACCENT_GREEN);
 	private final JButton buyBelowBtn = createCompactButton("Buy Below", BTN_BG, TEXT_MUTED);
+	private final JButton moveUpPctBtn = createCompactButton("24h Up %", BTN_BG, TEXT_MUTED);
+	private final JButton moveDownPctBtn = createCompactButton("24h Down %", BTN_BG, TEXT_MUTED);
+	private final JLabel targetFieldLabel = new JLabel("Target Price (GP)");
 	private final PlaceholderTextField targetGpField = new PlaceholderTextField("Target GP (e.g. 680k, 1.5m)");
-	private final JLabel parsedTargetHint = new JLabel("Enter a GP value or pick a % offset");
+	private final JLabel parsedTargetHint = new JLabel("Accepts shorthand: 680k, 1.5m, 2.2b");
+	private final JLabel taxHintLabel = new JLabel(" ");
+	private final JPanel presetRow = new JPanel(new GridLayout(1, 4, 4, 0));
 	private final JButton onlyBankedToggle = createCompactButton("Only when banked: OFF", BTN_BG, TEXT_MUTED);
+	private final JButton oneShotToggle = createCompactButton("One-shot (auto-pause): OFF", BTN_BG, TEXT_MUTED);
 	private final JButton saveAlertBtn = createCompactButton("Save Alert", new Color(46, 118, 72), TEXT_PRIMARY);
 
 	// Watch editor state
@@ -145,6 +187,10 @@ public class BankGePriceAlertsPanel extends PluginPanel
 	private String selectedItemName = "";
 	private AlertCondition selectedCondition = AlertCondition.SELL_ABOVE;
 	private boolean selectedOnlyWhenBanked = false;
+	private boolean selectedOneShot = false;
+	private boolean targetManuallyEdited = false;
+	private boolean programmaticTargetUpdate = false;
+	private int sparklineRequestToken = 0;
 	private final Timer searchDebounceTimer;
 	private final Timer clockRefreshTimer;
 
@@ -181,6 +227,7 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		add(buildStatusBar(), BorderLayout.SOUTH);
 
 		buildMoversTab();
+		buildGeOffersTab();
 		buildWatchTab();
 
 		switchTab(selectedTab, false);
@@ -193,6 +240,7 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		searchDebounceTimer.stop();
 		confirmClearResetTimer.stop();
 		clockRefreshTimer.stop();
+		scaledIconCache.clear();
 	}
 
 	private JPanel buildHeader()
@@ -239,18 +287,20 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		header.add(metaRow);
 		header.add(Box.createVerticalStrut(6));
 
-		JPanel tabsRow = new JPanel(new GridLayout(1, 3, 4, 0));
-		tabsRow.setBackground(ColorScheme.DARK_GRAY_COLOR);
-		tabsRow.setAlignmentX(Component.LEFT_ALIGNMENT);
+		JPanel tabsGrid = new JPanel(new GridLayout(2, 2, 4, 4));
+		tabsGrid.setBackground(ColorScheme.DARK_GRAY_COLOR);
+		tabsGrid.setAlignmentX(Component.LEFT_ALIGNMENT);
 
 		alertsTabBtn.addActionListener(e -> switchTab(TAB_ALERTS, true));
 		moversTabBtn.addActionListener(e -> switchTab(TAB_MOVERS, true));
+		geOffersTabBtn.addActionListener(e -> switchTab(TAB_GE_OFFERS, true));
 		watchTabBtn.addActionListener(e -> switchTab(TAB_WATCH, true));
 
-		tabsRow.add(alertsTabBtn);
-		tabsRow.add(moversTabBtn);
-		tabsRow.add(watchTabBtn);
-		header.add(tabsRow);
+		tabsGrid.add(alertsTabBtn);
+		tabsGrid.add(moversTabBtn);
+		tabsGrid.add(geOffersTabBtn);
+		tabsGrid.add(watchTabBtn);
+		header.add(tabsGrid);
 
 		return header;
 	}
@@ -277,66 +327,23 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		topStack.setLayout(new BoxLayout(topStack, BoxLayout.Y_AXIS));
 		topStack.setBackground(ColorScheme.DARK_GRAY_COLOR);
 
-		// Summary card
-		JPanel summaryCard = new JPanel();
-		summaryCard.setLayout(new BoxLayout(summaryCard, BoxLayout.Y_AXIS));
-		summaryCard.setBackground(CARD_BG);
-		summaryCard.setBorder(BorderFactory.createCompoundBorder(
-			BorderFactory.createLineBorder(CARD_BORDER),
-			new EmptyBorder(6, 8, 6, 8)
-		));
-		summaryCard.setAlignmentX(Component.LEFT_ALIGNMENT);
-
-		JPanel valRow = new JPanel(new BorderLayout());
-		valRow.setBackground(CARD_BG);
-		valRow.setAlignmentX(Component.LEFT_ALIGNMENT);
-		JLabel valTitle = new JLabel("Bank GE Value");
-		valTitle.setFont(FontManager.getRunescapeSmallFont());
-		valTitle.setForeground(TEXT_MUTED);
-		bankTotalValueLabel.setFont(FontManager.getRunescapeBoldFont());
-		bankTotalValueLabel.setForeground(TEXT_PRIMARY);
-		valRow.add(valTitle, BorderLayout.WEST);
-		valRow.add(bankTotalValueLabel, BorderLayout.EAST);
-
-		JPanel deltaRow = new JPanel(new BorderLayout());
-		deltaRow.setBackground(CARD_BG);
-		deltaRow.setAlignmentX(Component.LEFT_ALIGNMENT);
-		JLabel deltaTitle = new JLabel("24h Net Change");
-		deltaTitle.setFont(FontManager.getRunescapeSmallFont());
-		deltaTitle.setForeground(TEXT_MUTED);
-		bankDeltaLabel.setFont(FontManager.getRunescapeSmallFont());
-		bankDeltaLabel.setForeground(TEXT_MUTED);
-		deltaRow.add(deltaTitle, BorderLayout.WEST);
-		deltaRow.add(bankDeltaLabel, BorderLayout.EAST);
-
-		JPanel countRow = new JPanel(new BorderLayout());
-		countRow.setBackground(CARD_BG);
-		countRow.setAlignmentX(Component.LEFT_ALIGNMENT);
-		JLabel countTitle = new JLabel("Qualifying Movers");
-		countTitle.setFont(FontManager.getRunescapeSmallFont());
-		countTitle.setForeground(TEXT_MUTED);
-		moverCountsLabel.setFont(FontManager.getRunescapeSmallFont());
-		moverCountsLabel.setForeground(TEXT_DIM);
-		countRow.add(countTitle, BorderLayout.WEST);
-		countRow.add(moverCountsLabel, BorderLayout.EAST);
+		JPanel summaryCard = createSummaryCard();
+		addSummaryRow(summaryCard, "Bank GE Value", bankTotalValueLabel, true);
+		summaryCard.add(Box.createVerticalStrut(2));
+		addSummaryRow(summaryCard, "24h Net Change", bankDeltaLabel, false);
+		summaryCard.add(Box.createVerticalStrut(2));
+		addSummaryRow(summaryCard, "Qualifying Movers", moverCountsLabel, false);
 
 		ironmanNoticeLabel.setFont(FontManager.getRunescapeSmallFont());
 		ironmanNoticeLabel.setForeground(ACCENT_AMBER);
 		ironmanNoticeLabel.setBorder(new EmptyBorder(4, 0, 0, 0));
 		ironmanNoticeLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
 		ironmanNoticeLabel.setVisible(false);
-
-		summaryCard.add(valRow);
-		summaryCard.add(Box.createVerticalStrut(2));
-		summaryCard.add(deltaRow);
-		summaryCard.add(Box.createVerticalStrut(2));
-		summaryCard.add(countRow);
 		summaryCard.add(ironmanNoticeLabel);
 
 		topStack.add(summaryCard);
 		topStack.add(Box.createVerticalStrut(6));
 
-		// Sort & filter controls
 		JPanel sortRow = new JPanel(new BorderLayout(6, 0));
 		sortRow.setBackground(ColorScheme.DARK_GRAY_COLOR);
 		sortRow.setAlignmentX(Component.LEFT_ALIGNMENT);
@@ -382,11 +389,71 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		topStack.add(Box.createVerticalStrut(4));
 
 		moverSearchField.setAlignmentX(Component.LEFT_ALIGNMENT);
-		moverSearchField.getDocument().addDocumentListener(simpleDocumentListener(() -> renderMoversList(plugin.getLatestReport())));
+		moverSearchField.getDocument().addDocumentListener(simpleDocumentListener(() ->
+		{
+			if (selectedTab == TAB_MOVERS)
+			{
+				renderMoversList(plugin.getLatestReport());
+			}
+			else
+			{
+				moversDirty = true;
+			}
+		}));
 		topStack.add(moverSearchField);
 
 		moversTabRoot.add(topStack, BorderLayout.NORTH);
 		moversTabRoot.add(moversScroll, BorderLayout.CENTER);
+	}
+
+	private void buildGeOffersTab()
+	{
+		geOffersTabRoot.setBackground(ColorScheme.DARK_GRAY_COLOR);
+
+		JPanel summaryCard = createSummaryCard();
+		addSummaryRow(summaryCard, "Active Offers", geActiveCountLabel, true);
+		summaryCard.add(Box.createVerticalStrut(2));
+		addSummaryRow(summaryCard, "Undercut / Outbid", geFlaggedCountLabel, false);
+		summaryCard.add(Box.createVerticalStrut(2));
+		addSummaryRow(summaryCard, "Ready to Collect", geCompletedCountLabel, false);
+
+		geIronmanNoticeLabel.setFont(FontManager.getRunescapeSmallFont());
+		geIronmanNoticeLabel.setForeground(ACCENT_AMBER);
+		geIronmanNoticeLabel.setBorder(new EmptyBorder(4, 0, 0, 0));
+		geIronmanNoticeLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
+		geIronmanNoticeLabel.setVisible(false);
+		summaryCard.add(geIronmanNoticeLabel);
+
+		geOffersTabRoot.add(summaryCard, BorderLayout.NORTH);
+		geOffersTabRoot.add(geOffersScroll, BorderLayout.CENTER);
+	}
+
+	private static JPanel createSummaryCard()
+	{
+		JPanel card = new JPanel();
+		card.setLayout(new BoxLayout(card, BoxLayout.Y_AXIS));
+		card.setBackground(CARD_BG);
+		card.setBorder(BorderFactory.createCompoundBorder(
+			BorderFactory.createLineBorder(CARD_BORDER),
+			new EmptyBorder(6, 8, 6, 8)
+		));
+		card.setAlignmentX(Component.LEFT_ALIGNMENT);
+		return card;
+	}
+
+	private static void addSummaryRow(JPanel card, String labelText, JLabel valueLabel, boolean boldValue)
+	{
+		JPanel row = new JPanel(new BorderLayout());
+		row.setBackground(CARD_BG);
+		row.setAlignmentX(Component.LEFT_ALIGNMENT);
+		JLabel title = new JLabel(labelText);
+		title.setFont(FontManager.getRunescapeSmallFont());
+		title.setForeground(TEXT_MUTED);
+		valueLabel.setFont(boldValue ? FontManager.getRunescapeBoldFont() : FontManager.getRunescapeSmallFont());
+		valueLabel.setForeground(boldValue ? TEXT_PRIMARY : TEXT_MUTED);
+		row.add(title, BorderLayout.WEST);
+		row.add(valueLabel, BorderLayout.EAST);
+		card.add(row);
 	}
 
 	private void buildWatchTab()
@@ -419,7 +486,7 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		searchResultsPanel.setBackground(ColorScheme.DARK_GRAY_COLOR);
 		searchResultsPanel.setAlignmentX(Component.LEFT_ALIGNMENT);
 		watchTabPanel.add(searchResultsPanel);
-		watchTabPanel.add(Box.createVerticalStrut(6));
+		watchTabPanel.add(Box.createVerticalStrut(4));
 
 		// Selected item preview card
 		selectedItemCard.setBackground(CARD_BG);
@@ -428,7 +495,7 @@ public class BankGePriceAlertsPanel extends PluginPanel
 			new EmptyBorder(6, 8, 6, 8)
 		));
 		selectedItemCard.setAlignmentX(Component.LEFT_ALIGNMENT);
-		selectedItemCard.setMaximumSize(new Dimension(Integer.MAX_VALUE, 76));
+		selectedItemCard.setMaximumSize(new Dimension(Integer.MAX_VALUE, 88));
 
 		selectedIconLabel.setPreferredSize(new Dimension(28, 26));
 		selectedIconLabel.setHorizontalAlignment(SwingConstants.CENTER);
@@ -442,18 +509,36 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		selectedPriceLabel.setForeground(TEXT_MUTED);
 		selectedSpreadLabel.setFont(FontManager.getRunescapeSmallFont());
 		selectedSpreadLabel.setForeground(TEXT_DIM);
+		selectedMarginLabel.setFont(FontManager.getRunescapeSmallFont());
+		selectedMarginLabel.setForeground(TEXT_DIM);
 
 		selText.add(selectedNameLabel);
 		selText.add(Box.createVerticalStrut(2));
 		selText.add(selectedPriceLabel);
 		selText.add(selectedSpreadLabel);
+		selText.add(selectedMarginLabel);
 
 		selectedItemCard.add(selectedIconLabel, BorderLayout.WEST);
 		selectedItemCard.add(selText, BorderLayout.CENTER);
 		watchTabPanel.add(selectedItemCard);
-		watchTabPanel.add(Box.createVerticalStrut(8));
+		watchTabPanel.add(Box.createVerticalStrut(5));
 
-		// Condition pills
+		// Sparkline
+		sparklineComponent.setAlignmentX(Component.LEFT_ALIGNMENT);
+		sparklineComponent.setVisible(false);
+		sparklineComponent.setOnRangeChanged(range -> loadSparklineForSelectedItem());
+		watchTabPanel.add(sparklineComponent);
+		watchTabPanel.add(Box.createVerticalStrut(5));
+
+		// Existing rules for selected item
+		existingItemRulesPanel.setLayout(new BoxLayout(existingItemRulesPanel, BoxLayout.Y_AXIS));
+		existingItemRulesPanel.setBackground(ColorScheme.DARK_GRAY_COLOR);
+		existingItemRulesPanel.setAlignmentX(Component.LEFT_ALIGNMENT);
+		existingItemRulesPanel.setVisible(false);
+		watchTabPanel.add(existingItemRulesPanel);
+		watchTabPanel.add(Box.createVerticalStrut(6));
+
+		// Condition 2x2 pills
 		JLabel condLbl = new JLabel("Trigger Condition");
 		condLbl.setFont(FontManager.getRunescapeSmallFont());
 		condLbl.setForeground(TEXT_MUTED);
@@ -461,30 +546,41 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		watchTabPanel.add(condLbl);
 		watchTabPanel.add(Box.createVerticalStrut(3));
 
-		JPanel condRow = new JPanel(new GridLayout(1, 2, 4, 0));
-		condRow.setBackground(ColorScheme.DARK_GRAY_COLOR);
-		condRow.setAlignmentX(Component.LEFT_ALIGNMENT);
-		condRow.setMaximumSize(new Dimension(Integer.MAX_VALUE, 26));
+		JPanel condGrid = new JPanel(new GridLayout(2, 2, 4, 4));
+		condGrid.setBackground(ColorScheme.DARK_GRAY_COLOR);
+		condGrid.setAlignmentX(Component.LEFT_ALIGNMENT);
+		condGrid.setMaximumSize(new Dimension(Integer.MAX_VALUE, 52));
 
-		sellAboveBtn.addActionListener(e -> setConditionSelection(AlertCondition.SELL_ABOVE));
-		buyBelowBtn.addActionListener(e -> setConditionSelection(AlertCondition.BUY_BELOW));
+		sellAboveBtn.addActionListener(e -> onUserConditionSelected(AlertCondition.SELL_ABOVE));
+		buyBelowBtn.addActionListener(e -> onUserConditionSelected(AlertCondition.BUY_BELOW));
+		moveUpPctBtn.addActionListener(e -> onUserConditionSelected(AlertCondition.MOVE_UP_PCT));
+		moveDownPctBtn.addActionListener(e -> onUserConditionSelected(AlertCondition.MOVE_DOWN_PCT));
 
-		condRow.add(sellAboveBtn);
-		condRow.add(buyBelowBtn);
-		watchTabPanel.add(condRow);
+		condGrid.add(sellAboveBtn);
+		condGrid.add(buyBelowBtn);
+		condGrid.add(moveUpPctBtn);
+		condGrid.add(moveDownPctBtn);
+		watchTabPanel.add(condGrid);
 		watchTabPanel.add(Box.createVerticalStrut(8));
 
-		// Target GP field + quick % buttons
-		JLabel targetLbl = new JLabel("Target Price (GP)");
-		targetLbl.setFont(FontManager.getRunescapeSmallFont());
-		targetLbl.setForeground(TEXT_MUTED);
-		targetLbl.setAlignmentX(Component.LEFT_ALIGNMENT);
-		watchTabPanel.add(targetLbl);
+		// Target field + hints + preset buttons
+		targetFieldLabel.setFont(FontManager.getRunescapeSmallFont());
+		targetFieldLabel.setForeground(TEXT_MUTED);
+		targetFieldLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
+		watchTabPanel.add(targetFieldLabel);
 		watchTabPanel.add(Box.createVerticalStrut(3));
 
 		targetGpField.setAlignmentX(Component.LEFT_ALIGNMENT);
 		targetGpField.setMaximumSize(new Dimension(Integer.MAX_VALUE, 28));
-		targetGpField.getDocument().addDocumentListener(simpleDocumentListener(this::updateParsedTargetHint));
+		targetGpField.getDocument().addDocumentListener(simpleDocumentListener(() ->
+		{
+			if (!programmaticTargetUpdate)
+			{
+				targetManuallyEdited = true;
+			}
+			updateParsedTargetHint();
+			updateSparklineTargetLine();
+		}));
 		watchTabPanel.add(targetGpField);
 		watchTabPanel.add(Box.createVerticalStrut(3));
 
@@ -492,20 +588,21 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		parsedTargetHint.setForeground(TEXT_DIM);
 		parsedTargetHint.setAlignmentX(Component.LEFT_ALIGNMENT);
 		watchTabPanel.add(parsedTargetHint);
+
+		taxHintLabel.setFont(FontManager.getRunescapeSmallFont());
+		taxHintLabel.setForeground(TEXT_MUTED);
+		taxHintLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
+		taxHintLabel.setVisible(false);
+		watchTabPanel.add(taxHintLabel);
 		watchTabPanel.add(Box.createVerticalStrut(5));
 
-		JPanel pctRow = new JPanel(new GridLayout(1, 4, 4, 0));
-		pctRow.setBackground(ColorScheme.DARK_GRAY_COLOR);
-		pctRow.setAlignmentX(Component.LEFT_ALIGNMENT);
-		pctRow.setMaximumSize(new Dimension(Integer.MAX_VALUE, 24));
-		pctRow.add(createPercentPresetButton("-10%", -0.10, AlertCondition.BUY_BELOW));
-		pctRow.add(createPercentPresetButton("-5%", -0.05, AlertCondition.BUY_BELOW));
-		pctRow.add(createPercentPresetButton("+5%", 0.05, AlertCondition.SELL_ABOVE));
-		pctRow.add(createPercentPresetButton("+10%", 0.10, AlertCondition.SELL_ABOVE));
-		watchTabPanel.add(pctRow);
+		presetRow.setBackground(ColorScheme.DARK_GRAY_COLOR);
+		presetRow.setAlignmentX(Component.LEFT_ALIGNMENT);
+		presetRow.setMaximumSize(new Dimension(Integer.MAX_VALUE, 24));
+		watchTabPanel.add(presetRow);
 		watchTabPanel.add(Box.createVerticalStrut(8));
 
-		// Only when banked toggle
+		// Toggles
 		onlyBankedToggle.setAlignmentX(Component.LEFT_ALIGNMENT);
 		onlyBankedToggle.setMaximumSize(new Dimension(Integer.MAX_VALUE, 26));
 		onlyBankedToggle.setToolTipText("When ON, this alert only triggers if at least 1 of the item is in your bank");
@@ -515,6 +612,17 @@ public class BankGePriceAlertsPanel extends PluginPanel
 			updateOnlyBankedToggleStyle();
 		});
 		watchTabPanel.add(onlyBankedToggle);
+		watchTabPanel.add(Box.createVerticalStrut(4));
+
+		oneShotToggle.setAlignmentX(Component.LEFT_ALIGNMENT);
+		oneShotToggle.setMaximumSize(new Dimension(Integer.MAX_VALUE, 26));
+		oneShotToggle.setToolTipText("When ON, this alert automatically pauses after sending its first notification");
+		oneShotToggle.addActionListener(e ->
+		{
+			selectedOneShot = !selectedOneShot;
+			updateOneShotToggleStyle();
+		});
+		watchTabPanel.add(oneShotToggle);
 		watchTabPanel.add(Box.createVerticalStrut(10));
 
 		// Save CTA
@@ -527,9 +635,44 @@ public class BankGePriceAlertsPanel extends PluginPanel
 
 		setConditionSelection(AlertCondition.SELL_ABOVE);
 		updateOnlyBankedToggleStyle();
+		updateOneShotToggleStyle();
 	}
 
-	private JButton createPercentPresetButton(String label, double delta, AlertCondition suggestedCondition)
+	private void rebuildPresetButtons()
+	{
+		presetRow.removeAll();
+		if (selectedCondition.isPercentCondition())
+		{
+			Color fg = selectedCondition == AlertCondition.MOVE_UP_PCT ? ACCENT_GREEN : ACCENT_BLUE;
+			double[] pcts = {3.0, 5.0, 10.0, 20.0};
+			for (double p : pcts)
+			{
+				String lbl = ((int) p) + "%";
+				JButton btn = createCompactButton(lbl, BTN_BG, fg);
+				btn.addActionListener(e ->
+				{
+					if (selectedItemId <= 0)
+					{
+						setStatusMessage("Select an item first", true);
+						return;
+					}
+					setTargetFieldProgrammatically(Integer.toString((int) p));
+				});
+				presetRow.add(btn);
+			}
+		}
+		else
+		{
+			presetRow.add(createGpPercentPresetButton("-10%", -0.10, AlertCondition.BUY_BELOW));
+			presetRow.add(createGpPercentPresetButton("-5%", -0.05, AlertCondition.BUY_BELOW));
+			presetRow.add(createGpPercentPresetButton("+5%", 0.05, AlertCondition.SELL_ABOVE));
+			presetRow.add(createGpPercentPresetButton("+10%", 0.10, AlertCondition.SELL_ABOVE));
+		}
+		presetRow.revalidate();
+		presetRow.repaint();
+	}
+
+	private JButton createGpPercentPresetButton(String label, double delta, AlertCondition suggestedCondition)
 	{
 		JButton btn = createCompactButton(label, BTN_BG, delta > 0 ? ACCENT_GREEN : ACCENT_BLUE);
 		btn.addActionListener(e ->
@@ -539,7 +682,7 @@ public class BankGePriceAlertsPanel extends PluginPanel
 				setStatusMessage("Select an item first", true);
 				return;
 			}
-			long basePrice = resolveLivePrice(selectedItemId);
+			long basePrice = resolveLivePrice(selectedItemId, suggestedCondition);
 			if (basePrice <= 0L)
 			{
 				setStatusMessage("No live Wiki price yet for " + selectedItemName, true);
@@ -547,36 +690,98 @@ public class BankGePriceAlertsPanel extends PluginPanel
 			}
 			long target = Math.max(1L, Math.round(basePrice * (1.0 + delta)));
 			setConditionSelection(suggestedCondition);
-			targetGpField.setText(Long.toString(target));
-			updateParsedTargetHint();
+			setTargetFieldProgrammatically(Long.toString(target));
 		});
 		return btn;
 	}
 
+	private void onUserConditionSelected(AlertCondition cond)
+	{
+		boolean modeChanged = cond.isPercentCondition() != selectedCondition.isPercentCondition();
+		setConditionSelection(cond);
+		if (editingRuleId == null && selectedItemId > 0 && !targetManuallyEdited)
+		{
+			if (cond.isPercentCondition())
+			{
+				if (modeChanged || targetGpField.getText().trim().isEmpty())
+				{
+					setTargetFieldProgrammatically("5");
+				}
+			}
+			else
+			{
+				long live = resolveLivePrice(selectedItemId, cond);
+				if (live > 0L)
+				{
+					double mult = cond == AlertCondition.SELL_ABOVE ? 1.05 : 0.95;
+					setTargetFieldProgrammatically(Long.toString(Math.max(1L, Math.round(live * mult))));
+				}
+			}
+		}
+	}
+
+	private void setTargetFieldProgrammatically(String text)
+	{
+		programmaticTargetUpdate = true;
+		try
+		{
+			targetGpField.setText(text);
+		}
+		finally
+		{
+			programmaticTargetUpdate = false;
+		}
+		updateParsedTargetHint();
+		updateSparklineTargetLine();
+	}
+
 	private void switchTab(int tabIndex, boolean persist)
 	{
-		selectedTab = Math.max(0, Math.min(2, tabIndex));
+		selectedTab = Math.max(0, Math.min(3, tabIndex));
 		if (persist)
 		{
 			plugin.setSavedSelectedTab(selectedTab);
 		}
 		styleTabButton(alertsTabBtn, selectedTab == TAB_ALERTS);
 		styleTabButton(moversTabBtn, selectedTab == TAB_MOVERS);
+		styleTabButton(geOffersTabBtn, selectedTab == TAB_GE_OFFERS);
 		styleTabButton(watchTabBtn, selectedTab == TAB_WATCH);
 
 		bodyHost.removeAll();
 		if (selectedTab == TAB_ALERTS)
 		{
 			bodyHost.add(alertsScroll, BorderLayout.CENTER);
+			if (alertsDirty)
+			{
+				alertsDirty = false;
+				renderAlertsList(plugin.getLatestReport());
+			}
 		}
 		else if (selectedTab == TAB_MOVERS)
 		{
 			bodyHost.add(moversTabRoot, BorderLayout.CENTER);
+			if (moversDirty)
+			{
+				moversDirty = false;
+				BankMarketReport report = plugin.getLatestReport();
+				renderMoversSummary(report);
+				renderMoversList(report);
+			}
+		}
+		else if (selectedTab == TAB_GE_OFFERS)
+		{
+			bodyHost.add(geOffersTabRoot, BorderLayout.CENTER);
+			if (geOffersDirty)
+			{
+				geOffersDirty = false;
+				renderGeOffersTab(plugin.getLatestGeReport());
+			}
 		}
 		else
 		{
 			bodyHost.add(watchScroll, BorderLayout.CENTER);
 			updateSelectedItemPreview();
+			renderExistingItemRules();
 		}
 		bodyHost.revalidate();
 		bodyHost.repaint();
@@ -589,14 +794,34 @@ public class BankGePriceAlertsPanel extends PluginPanel
 			return;
 		}
 		BankMarketReport report = plugin.getLatestReport();
-		updateHeaderSummary(report);
+		GeOffersReport geReport = plugin.getLatestGeReport();
+		updateHeaderSummary(report, geReport);
 		updateLastUpdatedLabel();
-		renderAlertsList(report);
-		renderMoversSummary(report);
-		renderMoversList(report);
-		if (selectedItemId > 0)
+
+		alertsDirty = true;
+		moversDirty = true;
+		geOffersDirty = true;
+
+		if (selectedTab == TAB_ALERTS)
+		{
+			alertsDirty = false;
+			renderAlertsList(report);
+		}
+		else if (selectedTab == TAB_MOVERS)
+		{
+			moversDirty = false;
+			renderMoversSummary(report);
+			renderMoversList(report);
+		}
+		else if (selectedTab == TAB_GE_OFFERS)
+		{
+			geOffersDirty = false;
+			renderGeOffersTab(geReport);
+		}
+		else if (selectedTab == TAB_WATCH && selectedItemId > 0)
 		{
 			updateSelectedItemPreview();
+			renderExistingItemRules();
 		}
 	}
 
@@ -610,7 +835,7 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		statusBar.setForeground(isWarning ? ACCENT_AMBER : TEXT_MUTED);
 	}
 
-	private void updateHeaderSummary(BankMarketReport report)
+	private void updateHeaderSummary(BankMarketReport report, GeOffersReport geReport)
 	{
 		int alertCount = report.getAlertEvaluations().size();
 		int triggered = report.getActiveTriggeredAlerts();
@@ -627,15 +852,32 @@ public class BankGePriceAlertsPanel extends PluginPanel
 			alertsTabBtn.setText("Alerts");
 		}
 
+		int geUndercut = geReport.getUndercutCount();
+		int geTotal = geReport.getEvaluations().size();
+		if (geUndercut > 0)
+		{
+			geOffersTabBtn.setText("GE Offers (" + geUndercut + "!)");
+		}
+		else if (geTotal > 0)
+		{
+			geOffersTabBtn.setText("GE Offers (" + geTotal + ")");
+		}
+		else
+		{
+			geOffersTabBtn.setText("GE Offers");
+		}
+
 		if (!report.isBankLoaded())
 		{
 			headerDeltaPill.setText("Open Bank");
 			headerDeltaPill.setForeground(TEXT_MUTED);
+			headerDeltaPill.setToolTipText("Open your bank once in-game to scan tradeable items");
 		}
 		else if (!report.isPricesLoaded())
 		{
 			headerDeltaPill.setText("Loading...");
 			headerDeltaPill.setForeground(TEXT_MUTED);
+			headerDeltaPill.setToolTipText(null);
 		}
 		else
 		{
@@ -643,6 +885,15 @@ public class BankGePriceAlertsPanel extends PluginPanel
 			double pct = report.getTotalBank24hDeltaPercent();
 			headerDeltaPill.setText(GpFormat.formatSignedGp(delta) + " (" + GpFormat.formatSignedPercent(pct) + ")");
 			headerDeltaPill.setForeground(delta > 0L ? ACCENT_GREEN : (delta < 0L ? ACCENT_CORAL : TEXT_MUTED));
+			StringBuilder tip = new StringBuilder();
+			tip.append("Bank GE Value: ").append(GpFormat.formatGp(report.getTotalBankGeValue())).append(" gp");
+			if (report.getStaleOrLowVolDeltaCount() > 0)
+			{
+				tip.append(" | Includes ").append(report.getStaleOrLowVolDeltaCount())
+					.append(" stale/low-vol item(s) contributing ")
+					.append(GpFormat.formatSignedGp(report.getStaleOrLowVolDeltaGp()));
+			}
+			headerDeltaPill.setToolTipText(tip.toString());
 		}
 	}
 
@@ -693,7 +944,7 @@ public class BankGePriceAlertsPanel extends PluginPanel
 			confirmClearArmed = false;
 			JPanel emptyCard = buildEmptyStateCard(
 				"No Price Alerts Yet",
-				"Watch any tradeable OSRS item for Sell Above or Buy Below targets, right-click an item in your bank, or click + Alert on a bank mover.",
+				"Watch any tradeable OSRS item for Sell Above, Buy Below, or 24h % Move targets, right-click an item in your bank, or click + Alert on a bank mover.",
 				"+ Add First Alert",
 				() -> switchTab(TAB_WATCH, true)
 			);
@@ -723,7 +974,7 @@ public class BankGePriceAlertsPanel extends PluginPanel
 			styleFilterButton(allBtn, "ALL".equals(alertFilter), TEXT_PRIMARY);
 			allBtn.addActionListener(e -> plugin.setActiveAlertFilter("ALL"));
 
-			JButton trigBtn = createCompactButton("Triggered (" + report.getActiveTriggeredAlerts() + ")", BTN_BG, TEXT_MUTED);
+			JButton trigBtn = createCompactButton("Hit (" + report.getActiveTriggeredAlerts() + ")", BTN_BG, TEXT_MUTED);
 			styleFilterButton(trigBtn, "TRIGGERED".equals(alertFilter), ACCENT_GREEN);
 			trigBtn.addActionListener(e -> plugin.setActiveAlertFilter("TRIGGERED"));
 
@@ -825,8 +1076,9 @@ public class BankGePriceAlertsPanel extends PluginPanel
 	private JPanel buildAlertCard(AlertEvaluation eval)
 	{
 		PriceAlertRule rule = eval.getRule();
-		boolean isSell = rule.getCondition() == AlertCondition.SELL_ABOVE;
-		Color accent = isSell ? ACCENT_GREEN : ACCENT_BLUE;
+		AlertCondition cond = rule.getCondition();
+		boolean isPositiveAccent = cond == AlertCondition.SELL_ABOVE || cond == AlertCondition.MOVE_UP_PCT;
+		Color accent = isPositiveAccent ? ACCENT_GREEN : ACCENT_BLUE;
 		Color border = eval.isTriggered() ? accent : CARD_BORDER;
 
 		JPanel card = new JPanel(new BorderLayout(0, 5));
@@ -837,7 +1089,6 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		));
 		card.setAlignmentX(Component.LEFT_ALIGNMENT);
 
-		// Top: icon + details
 		JPanel top = new JPanel(new BorderLayout(7, 0));
 		top.setBackground(CARD_BG);
 
@@ -878,9 +1129,37 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		}
 		else if (eval.isTriggered())
 		{
-			statePill.setText(isSell ? "SELL" : "BUY");
+			String pillText;
+			if (cond == AlertCondition.SELL_ABOVE)
+			{
+				pillText = "SELL";
+			}
+			else if (cond == AlertCondition.BUY_BELOW)
+			{
+				pillText = "BUY";
+			}
+			else
+			{
+				pillText = GpFormat.formatShortBadgePercent(eval.getCurrentChangePercent());
+			}
+			statePill.setText(pillText);
 			statePill.setBackground(new Color(accent.getRed(), accent.getGreen(), accent.getBlue(), 45));
 			statePill.setForeground(accent);
+		}
+		else if (cond.isPercentCondition())
+		{
+			if (eval.getCurrentPrice() > 0L && !eval.isStaleQuoteBlocked())
+			{
+				statePill.setText(GpFormat.formatSignedPercent(eval.getCurrentChangePercent()));
+				statePill.setBackground(SURFACE_BG);
+				statePill.setForeground(TEXT_MUTED);
+			}
+			else
+			{
+				statePill.setText("--");
+				statePill.setBackground(SURFACE_BG);
+				statePill.setForeground(TEXT_DIM);
+			}
 		}
 		else if (eval.getCurrentPrice() > 0L)
 		{
@@ -898,18 +1177,35 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		nameRow.add(nameLbl, BorderLayout.CENTER);
 		nameRow.add(statePill, BorderLayout.EAST);
 
-		String op = isSell ? ">=" : "<=";
-		String nowStr = eval.getCurrentPrice() > 0L ? GpFormat.formatGp(eval.getCurrentPrice()) : "--";
-		JLabel priceLbl = new JLabel("Now " + nowStr + "  |  Target " + op + " " + GpFormat.formatGp(rule.getTargetPrice()));
+		JLabel priceLbl = new JLabel();
 		priceLbl.setFont(FontManager.getRunescapeSmallFont());
 		priceLbl.setForeground(TEXT_MUTED);
 		priceLbl.setAlignmentX(Component.LEFT_ALIGNMENT);
-		if (eval.getLatestHigh() > 0L || eval.getLatestLow() > 0L)
+
+		if (cond.isPercentCondition())
 		{
-			String basisTxt = eval.getPriceBasis() != null ? eval.getPriceBasis().getDisplayName() : "Wiki Mid";
-			priceLbl.setToolTipText("Basis: " + basisTxt
-				+ " | Instant Buy: " + GpFormat.formatGp(eval.getLatestHigh())
-				+ " gp | Instant Sell: " + GpFormat.formatGp(eval.getLatestLow()) + " gp");
+			boolean isUp = cond == AlertCondition.MOVE_UP_PCT;
+			String op = isUp ? ">=" : "<=";
+			double signedTarget = isUp ? rule.getTargetPercent() : -rule.getTargetPercent();
+			String nowPct = eval.getCurrentPrice() > 0L ? GpFormat.formatSignedPercent(eval.getCurrentChangePercent()) : "--";
+			priceLbl.setText("24h " + nowPct + "  " + op + " " + GpFormat.formatSignedPercent(signedTarget));
+			if (eval.getCurrentPrice() > 0L)
+			{
+				priceLbl.setToolTipText("Wiki Mid: " + GpFormat.formatGp(eval.getCurrentPrice()) + " gp");
+			}
+		}
+		else
+		{
+			String op = cond == AlertCondition.SELL_ABOVE ? ">=" : "<=";
+			String nowStr = eval.getCurrentPrice() > 0L ? GpFormat.formatGp(eval.getCurrentPrice()) : "--";
+			priceLbl.setText("Now " + nowStr + "  " + op + " " + GpFormat.formatGp(rule.getTargetPrice()));
+			if (eval.getLatestHigh() > 0L || eval.getLatestLow() > 0L)
+			{
+				String basisTxt = eval.getPriceBasis() != null ? eval.getPriceBasis().getDisplayName() : "Wiki Mid";
+				priceLbl.setToolTipText("Basis: " + basisTxt
+					+ " | Buy: " + GpFormat.formatGp(eval.getLatestHigh())
+					+ " | Sell: " + GpFormat.formatGp(eval.getLatestLow()));
+			}
 		}
 
 		StringBuilder meta = new StringBuilder();
@@ -925,9 +1221,22 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		{
 			meta.append("Not banked");
 		}
+		if (cond == AlertCondition.SELL_ABOVE)
+		{
+			long netUnit = GeTaxCalculator.netSellPerItem(rule.getItemId(), rule.getTargetPrice());
+			meta.append("  |  Net ").append(GpFormat.formatGp(netUnit));
+		}
 		if (rule.isOnlyWhenBanked())
 		{
 			meta.append("  |  Bank only");
+		}
+		if (rule.isOneShot())
+		{
+			meta.append("  |  1-shot");
+		}
+		if (eval.isStaleQuoteBlocked())
+		{
+			meta.append("  |  Stale quote");
 		}
 		if (eval.isInCooldown())
 		{
@@ -935,8 +1244,8 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		}
 		JLabel metaLbl = new JLabel(meta.toString());
 		metaLbl.setFont(FontManager.getRunescapeSmallFont());
-		boolean warnBanked = rule.isOnlyWhenBanked() && eval.getBankQuantity() <= 0;
-		metaLbl.setForeground(warnBanked ? ACCENT_AMBER : (eval.isPlaceholderInBank() ? TEXT_MUTED : TEXT_DIM));
+		boolean warn = (rule.isOnlyWhenBanked() && eval.getBankQuantity() <= 0) || eval.isStaleQuoteBlocked();
+		metaLbl.setForeground(warn ? ACCENT_AMBER : (eval.isPlaceholderInBank() ? TEXT_MUTED : TEXT_DIM));
 		metaLbl.setAlignmentX(Component.LEFT_ALIGNMENT);
 
 		info.add(nameRow);
@@ -945,7 +1254,6 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		info.add(metaLbl);
 		top.add(info, BorderLayout.CENTER);
 
-		// Actions row
 		JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
 		actions.setBackground(CARD_BG);
 
@@ -964,8 +1272,8 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		JButton toggleBtn = createCompactButton(rule.isEnabled() ? "Pause" : "Resume", BTN_BG, rule.isEnabled() ? TEXT_MUTED : ACCENT_GREEN);
 		toggleBtn.addActionListener(e ->
 		{
-			plugin.toggleAlertEnabled(rule.getId());
-			setStatusMessage((rule.isEnabled() ? "Resumed " : "Paused ") + rule.getItemName(), false);
+			boolean nowEnabled = plugin.toggleAlertEnabled(rule.getId());
+			setStatusMessage((nowEnabled ? "Resumed " : "Paused ") + rule.getItemName(), false);
 		});
 
 		JButton editBtn = createCompactButton("Edit", BTN_BG, TEXT_PRIMARY);
@@ -1004,22 +1312,40 @@ public class BankGePriceAlertsPanel extends PluginPanel
 			bankTotalValueLabel.setText("--");
 			bankDeltaLabel.setText("Open bank to scan");
 			bankDeltaLabel.setForeground(TEXT_DIM);
+			bankDeltaLabel.setToolTipText(null);
 			moverCountsLabel.setText("0 up / 0 down");
+			moverCountsLabel.setToolTipText(null);
 		}
 		else if (!report.isPricesLoaded())
 		{
 			bankTotalValueLabel.setText("Loading...");
 			bankDeltaLabel.setText("--");
 			bankDeltaLabel.setForeground(TEXT_DIM);
+			bankDeltaLabel.setToolTipText(null);
 			moverCountsLabel.setText(report.getBankedUniqueCount() + " items cached");
+			moverCountsLabel.setToolTipText(null);
 		}
 		else
 		{
 			bankTotalValueLabel.setText(GpFormat.formatGp(report.getTotalBankGeValue()) + " gp");
 			long delta = report.getTotalBank24hDeltaGp();
 			double pct = report.getTotalBank24hDeltaPercent();
-			bankDeltaLabel.setText(GpFormat.formatSignedGp(delta) + " (" + GpFormat.formatSignedPercent(pct) + ")");
+			String deltaTxt = GpFormat.formatSignedGp(delta) + " (" + GpFormat.formatSignedPercent(pct) + ")";
+			if (report.getStaleOrLowVolDeltaCount() > 0)
+			{
+				deltaTxt += " *";
+				bankDeltaLabel.setToolTipText("Includes " + report.getStaleOrLowVolDeltaCount()
+					+ " stale or low-volume stack(s) contributing "
+					+ GpFormat.formatSignedGp(report.getStaleOrLowVolDeltaGp())
+					+ " (hidden from Movers list)");
+			}
+			else
+			{
+				bankDeltaLabel.setToolTipText(null);
+			}
+			bankDeltaLabel.setText(deltaTxt);
 			bankDeltaLabel.setForeground(delta > 0L ? ACCENT_GREEN : (delta < 0L ? ACCENT_CORAL : TEXT_MUTED));
+
 			String moverSummary = report.getQualifyingGainers() + " up / " + report.getQualifyingLosers() + " down";
 			if (report.getStaleSkippedCount() > 0)
 			{
@@ -1227,6 +1553,205 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		return card;
 	}
 
+	private void renderGeOffersTab(GeOffersReport geReport)
+	{
+		geActiveCountLabel.setText(Integer.toString(geReport.getActiveCount()));
+		geFlaggedCountLabel.setText(Integer.toString(geReport.getUndercutCount()));
+		geFlaggedCountLabel.setForeground(geReport.getUndercutCount() > 0 ? ACCENT_AMBER : TEXT_MUTED);
+		geCompletedCountLabel.setText(Integer.toString(geReport.getCompletedCount()));
+		geCompletedCountLabel.setForeground(geReport.getCompletedCount() > 0 ? ACCENT_GREEN : TEXT_MUTED);
+
+		AccountMode mode = plugin.getAccountMode();
+		if (mode != null && mode.isIronman())
+		{
+			geIronmanNoticeLabel.setText(mode.getDisplayName() + ": Bonds only on GE");
+			geIronmanNoticeLabel.setVisible(true);
+		}
+		else
+		{
+			geIronmanNoticeLabel.setVisible(false);
+		}
+
+		int scrollPos = geOffersScroll.getVerticalScrollBar().getValue();
+		geOffersListPanel.removeAll();
+		geOffersListPanel.setLayout(new BoxLayout(geOffersListPanel, BoxLayout.Y_AXIS));
+		geOffersListPanel.setBackground(ColorScheme.DARK_GRAY_COLOR);
+
+		List<GeOfferEvaluation> evals = geReport.getEvaluations();
+		if (evals.isEmpty())
+		{
+			geOffersListPanel.add(buildEmptyStateCard(
+				"No Active GE Offers",
+				"Your live Grand Exchange buy and sell offers will appear here once loaded in-game, compared against Wiki instant buy/sell prices with 2% tax calculations.",
+				null,
+				null
+			));
+		}
+		else
+		{
+			for (GeOfferEvaluation eval : evals)
+			{
+				geOffersListPanel.add(buildGeOfferCard(eval));
+				geOffersListPanel.add(Box.createVerticalStrut(6));
+			}
+		}
+
+		geOffersListPanel.add(Box.createVerticalGlue());
+		geOffersListPanel.revalidate();
+		geOffersListPanel.repaint();
+		SwingUtilities.invokeLater(() -> geOffersScroll.getVerticalScrollBar().setValue(scrollPos));
+	}
+
+	private JPanel buildGeOfferCard(GeOfferEvaluation eval)
+	{
+		GeOfferSnapshot offer = eval.getOffer();
+		OfferStatus status = eval.getStatus();
+		boolean isSell = offer.getSide() == OfferSide.SELL;
+
+		Color statusColor;
+		String statusLabel;
+		switch (status)
+		{
+			case UNDERCUT:
+				statusColor = ACCENT_CORAL;
+				statusLabel = "UNDERCUT";
+				break;
+			case OUTBID:
+				statusColor = ACCENT_AMBER;
+				statusLabel = "OUTBID";
+				break;
+			case COMPLETED:
+				statusColor = ACCENT_GREEN;
+				statusLabel = "DONE";
+				break;
+			case COMPETITIVE:
+				statusColor = ACCENT_GREEN;
+				statusLabel = "OK";
+				break;
+			case NO_PRICE:
+			default:
+				statusColor = TEXT_DIM;
+				statusLabel = "--";
+				break;
+		}
+
+		Color border = eval.isFlagged() ? statusColor : CARD_BORDER;
+
+		JPanel card = new JPanel(new BorderLayout(0, 4));
+		card.setBackground(CARD_BG);
+		card.setBorder(BorderFactory.createCompoundBorder(
+			BorderFactory.createLineBorder(border),
+			new EmptyBorder(6, 7, 6, 7)
+		));
+		card.setAlignmentX(Component.LEFT_ALIGNMENT);
+
+		JPanel top = new JPanel(new BorderLayout(7, 0));
+		top.setBackground(CARD_BG);
+		top.add(createItemIconLabel(offer.getItemId(), 26, 24), BorderLayout.WEST);
+
+		JPanel info = new JPanel();
+		info.setLayout(new BoxLayout(info, BoxLayout.Y_AXIS));
+		info.setBackground(CARD_BG);
+
+		JPanel nameRow = new JPanel(new BorderLayout(4, 0));
+		nameRow.setBackground(CARD_BG);
+		nameRow.setAlignmentX(Component.LEFT_ALIGNMENT);
+
+		JLabel nameLbl = new JLabel(offer.getItemName());
+		nameLbl.setFont(FontManager.getRunescapeBoldFont());
+		nameLbl.setForeground(TEXT_PRIMARY);
+		nameLbl.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+		nameLbl.setToolTipText("Click to copy item name");
+		nameLbl.addMouseListener(new MouseAdapter()
+		{
+			@Override
+			public void mouseClicked(MouseEvent e)
+			{
+				copyToClipboard(offer.getItemName());
+			}
+		});
+
+		JLabel statePill = new JLabel(statusLabel);
+		statePill.setFont(FontManager.getRunescapeSmallFont());
+		statePill.setOpaque(true);
+		statePill.setBorder(new EmptyBorder(1, 5, 1, 5));
+		statePill.setBackground(new Color(statusColor.getRed(), statusColor.getGreen(), statusColor.getBlue(), 40));
+		statePill.setForeground(statusColor);
+
+		nameRow.add(nameLbl, BorderLayout.CENTER);
+		nameRow.add(statePill, BorderLayout.EAST);
+
+		String sideTxt = isSell ? "SELL" : "BUY";
+		JLabel offerLine = new JLabel(sideTxt + " @ " + GpFormat.formatGp(offer.getOfferPrice())
+			+ "  |  " + offer.getQuantitySold() + "/" + offer.getTotalQuantity());
+		offerLine.setFont(FontManager.getRunescapeSmallFont());
+		offerLine.setForeground(TEXT_MUTED);
+		offerLine.setAlignmentX(Component.LEFT_ALIGNMENT);
+
+		String wikiLineTxt;
+		if (status == OfferStatus.UNDERCUT)
+		{
+			wikiLineTxt = "Wiki Buy " + GpFormat.formatGp(eval.getWikiHigh())
+				+ " (+" + GpFormat.formatGp(eval.getGapGp()) + " above)";
+		}
+		else if (status == OfferStatus.OUTBID)
+		{
+			wikiLineTxt = "Wiki Sell " + GpFormat.formatGp(eval.getWikiLow())
+				+ " (-" + GpFormat.formatGp(eval.getGapGp()) + " below)";
+		}
+		else if (status == OfferStatus.COMPLETED)
+		{
+			wikiLineTxt = "Ready to collect in Grand Exchange";
+		}
+		else if (status == OfferStatus.COMPETITIVE)
+		{
+			long ref = isSell ? eval.getWikiHigh() : eval.getWikiLow();
+			String refLbl = isSell ? "Wiki Buy " : "Wiki Sell ";
+			wikiLineTxt = refLbl + GpFormat.formatGp(ref) + " (competitive)";
+		}
+		else
+		{
+			wikiLineTxt = "Waiting for Wiki price quote";
+		}
+		JLabel wikiLbl = new JLabel(wikiLineTxt);
+		wikiLbl.setFont(FontManager.getRunescapeSmallFont());
+		wikiLbl.setForeground(eval.isFlagged() ? statusColor : TEXT_DIM);
+		wikiLbl.setAlignmentX(Component.LEFT_ALIGNMENT);
+
+		info.add(nameRow);
+		info.add(Box.createVerticalStrut(2));
+		info.add(offerLine);
+		info.add(wikiLbl);
+
+		if (isSell)
+		{
+			StringBuilder taxTxt = new StringBuilder("Net ");
+			taxTxt.append(GpFormat.formatGp(eval.getNetSellPerItem())).append("/ea");
+			if (offer.getRemainingQuantity() > 0)
+			{
+				taxTxt.append("  |  Rem ").append(GpFormat.formatGp(eval.getNetRemainingProceeds()));
+			}
+			JLabel taxLbl = new JLabel(taxTxt.toString());
+			taxLbl.setFont(FontManager.getRunescapeSmallFont());
+			taxLbl.setForeground(TEXT_DIM);
+			taxLbl.setAlignmentX(Component.LEFT_ALIGNMENT);
+			info.add(taxLbl);
+		}
+
+		top.add(info, BorderLayout.CENTER);
+
+		JPanel bottom = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
+		bottom.setBackground(CARD_BG);
+		JButton alertBtn = createCompactButton("+ Alert", BTN_BG, ACCENT_BLUE);
+		alertBtn.addActionListener(e -> openWatchForNewItem(offer.getItemId(), offer.getItemName(), offer.getOfferPrice()));
+		bottom.add(alertBtn);
+
+		card.add(top, BorderLayout.CENTER);
+		card.add(bottom, BorderLayout.SOUTH);
+		card.setMaximumSize(new Dimension(Integer.MAX_VALUE, card.getPreferredSize().height + 8));
+		return card;
+	}
+
 	private void runItemSearch()
 	{
 		if (disposed)
@@ -1332,6 +1857,13 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		saveAlertBtn.setText("Save Alert");
 		itemSearchField.setText("");
 		searchResultsPanel.removeAll();
+
+		selectedOnlyWhenBanked = false;
+		selectedOneShot = false;
+		targetManuallyEdited = false;
+		updateOnlyBankedToggleStyle();
+		updateOneShotToggleStyle();
+
 		boolean isEmptyPlaceholder = plugin.getBankQuantity(itemId) <= 0 && plugin.hasPlaceholderInBank(itemId);
 		setConditionSelection(isEmptyPlaceholder ? AlertCondition.BUY_BELOW : AlertCondition.SELL_ABOVE);
 		selectItemForWatch(itemId, itemName, livePrice);
@@ -1349,12 +1881,24 @@ public class BankGePriceAlertsPanel extends PluginPanel
 
 		selectedItemId = rule.getItemId();
 		selectedItemName = rule.getItemName();
+		targetManuallyEdited = true;
 		setConditionSelection(rule.getCondition());
 		selectedOnlyWhenBanked = rule.isOnlyWhenBanked();
+		selectedOneShot = rule.isOneShot();
 		updateOnlyBankedToggleStyle();
-		targetGpField.setText(Long.toString(rule.getTargetPrice()));
+		updateOneShotToggleStyle();
+
+		if (rule.getCondition().isPercentCondition())
+		{
+			setTargetFieldProgrammatically(formatCleanPercentInput(rule.getTargetPercent()));
+		}
+		else
+		{
+			setTargetFieldProgrammatically(Long.toString(rule.getTargetPrice()));
+		}
 		updateSelectedItemPreview();
-		updateParsedTargetHint();
+		loadSparklineForSelectedItem();
+		renderExistingItemRules();
 		switchTab(TAB_WATCH, true);
 	}
 
@@ -1363,37 +1907,174 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		editingRuleId = null;
 		selectedItemId = -1;
 		selectedItemName = "";
+		targetManuallyEdited = false;
+		sparklineRequestToken++;
 		watchHeaderLabel.setText("Add Price Alert");
 		cancelEditBtn.setVisible(false);
 		saveAlertBtn.setText("Save Alert");
 		itemSearchField.setText("");
 		searchResultsPanel.removeAll();
-		targetGpField.setText("");
 		selectedOnlyWhenBanked = false;
+		selectedOneShot = false;
 		setConditionSelection(AlertCondition.SELL_ABOVE);
+		setTargetFieldProgrammatically("");
 		updateOnlyBankedToggleStyle();
+		updateOneShotToggleStyle();
+		sparklineComponent.clear();
+		sparklineComponent.setVisible(false);
 		updateSelectedItemPreview();
-		updateParsedTargetHint();
+		renderExistingItemRules();
 	}
 
 	private void selectItemForWatch(int itemId, String itemName, long fallbackPrice)
 	{
 		selectedItemId = itemId;
 		selectedItemName = itemName;
+		targetManuallyEdited = false;
 		updateSelectedItemPreview();
+		loadSparklineForSelectedItem();
+		renderExistingItemRules();
 
-		long live = resolveLivePrice(itemId);
-		if (live <= 0L)
+		if (editingRuleId == null)
 		{
-			live = fallbackPrice;
+			if (selectedCondition.isPercentCondition())
+			{
+				setTargetFieldProgrammatically("5");
+			}
+			else
+			{
+				long live = resolveLivePrice(itemId, selectedCondition);
+				if (live <= 0L)
+				{
+					live = fallbackPrice;
+				}
+				if (live > 0L)
+				{
+					double mult = selectedCondition == AlertCondition.SELL_ABOVE ? 1.05 : 0.95;
+					long suggested = Math.max(1L, Math.round(live * mult));
+					setTargetFieldProgrammatically(Long.toString(suggested));
+				}
+			}
 		}
-		if (editingRuleId == null && live > 0L)
+	}
+
+	private void loadSparklineForSelectedItem()
+	{
+		if (selectedItemId <= 0)
 		{
-			double mult = selectedCondition == AlertCondition.SELL_ABOVE ? 1.05 : 0.95;
-			long suggested = Math.max(1L, Math.round(live * mult));
-			targetGpField.setText(Long.toString(suggested));
-			updateParsedTargetHint();
+			sparklineComponent.clear();
+			sparklineComponent.setVisible(false);
+			return;
 		}
+		sparklineComponent.setVisible(true);
+		sparklineComponent.setLoading(true);
+		updateSparklineTargetLine();
+
+		final int token = ++sparklineRequestToken;
+		final int itemId = selectedItemId;
+		plugin.requestTimeseries(itemId, sparklineComponent.getActiveRange(), (points, error) ->
+		{
+			if (disposed || token != sparklineRequestToken || selectedItemId != itemId)
+			{
+				return;
+			}
+			sparklineComponent.setSeries(points, error);
+		});
+	}
+
+	private void updateSparklineTargetLine()
+	{
+		if (selectedItemId <= 0 || selectedCondition.isPercentCondition())
+		{
+			sparklineComponent.setTargetPrice(0L);
+			return;
+		}
+		long parsed = GpFormat.parseGp(targetGpField.getText());
+		sparklineComponent.setTargetPrice(Math.max(0L, parsed));
+	}
+
+	private void renderExistingItemRules()
+	{
+		existingItemRulesPanel.removeAll();
+		if (selectedItemId <= 0)
+		{
+			existingItemRulesPanel.setVisible(false);
+			existingItemRulesPanel.revalidate();
+			existingItemRulesPanel.repaint();
+			return;
+		}
+		List<PriceAlertRule> rules = plugin.getRulesForItem(selectedItemId);
+		if (rules.isEmpty())
+		{
+			existingItemRulesPanel.setVisible(false);
+			existingItemRulesPanel.revalidate();
+			existingItemRulesPanel.repaint();
+			return;
+		}
+
+		existingItemRulesPanel.setVisible(true);
+		JLabel hdr = new JLabel("Existing alerts (" + rules.size() + ")");
+		hdr.setFont(FontManager.getRunescapeSmallFont());
+		hdr.setForeground(TEXT_MUTED);
+		hdr.setAlignmentX(Component.LEFT_ALIGNMENT);
+		existingItemRulesPanel.add(hdr);
+		existingItemRulesPanel.add(Box.createVerticalStrut(3));
+
+		for (PriceAlertRule rule : rules)
+		{
+			existingItemRulesPanel.add(buildExistingRuleRow(rule));
+			existingItemRulesPanel.add(Box.createVerticalStrut(3));
+		}
+		existingItemRulesPanel.revalidate();
+		existingItemRulesPanel.repaint();
+	}
+
+	private JPanel buildExistingRuleRow(PriceAlertRule rule)
+	{
+		boolean isEditingThis = rule.getId() != null && rule.getId().equals(editingRuleId);
+		JPanel row = new JPanel(new BorderLayout(4, 0));
+		row.setBackground(SURFACE_BG);
+		row.setBorder(BorderFactory.createCompoundBorder(
+			BorderFactory.createLineBorder(isEditingThis ? ACCENT_BLUE : CARD_BORDER),
+			new EmptyBorder(3, 6, 3, 6)
+		));
+		row.setAlignmentX(Component.LEFT_ALIGNMENT);
+		row.setMaximumSize(new Dimension(Integer.MAX_VALUE, 26));
+
+		AlertCondition cond = rule.getCondition();
+		String summary;
+		if (cond.isPercentCondition())
+		{
+			String op = cond == AlertCondition.MOVE_UP_PCT ? ">=" : "<=";
+			double signed = cond == AlertCondition.MOVE_UP_PCT ? rule.getTargetPercent() : -rule.getTargetPercent();
+			summary = "24h " + op + " " + GpFormat.formatSignedPercent(signed);
+		}
+		else
+		{
+			String lbl = cond == AlertCondition.SELL_ABOVE ? "Sell >=" : "Buy <=";
+			summary = lbl + " " + GpFormat.formatGp(rule.getTargetPrice());
+		}
+		if (!rule.isEnabled())
+		{
+			summary += " (paused)";
+		}
+		else if (rule.isOneShot())
+		{
+			summary += " (1-shot)";
+		}
+
+		JLabel textLbl = new JLabel(summary);
+		textLbl.setFont(FontManager.getRunescapeSmallFont());
+		textLbl.setForeground(rule.isEnabled() ? TEXT_PRIMARY : TEXT_DIM);
+
+		JButton editBtn = createCompactButton(isEditingThis ? "Editing" : "Edit", BTN_BG, isEditingThis ? ACCENT_BLUE : TEXT_MUTED);
+		editBtn.setMargin(new Insets(1, 5, 1, 5));
+		editBtn.setEnabled(!isEditingThis);
+		editBtn.addActionListener(e -> openWatchForEdit(rule));
+
+		row.add(textLbl, BorderLayout.CENTER);
+		row.add(editBtn, BorderLayout.EAST);
+		return row;
 	}
 
 	private void updateSelectedItemPreview()
@@ -1404,6 +2085,7 @@ public class BankGePriceAlertsPanel extends PluginPanel
 			selectedNameLabel.setText("No item selected");
 			selectedPriceLabel.setText("Search above or click + Alert on a bank mover");
 			selectedSpreadLabel.setText(" ");
+			selectedMarginLabel.setText(" ");
 			return;
 		}
 
@@ -1433,23 +2115,46 @@ public class BankGePriceAlertsPanel extends PluginPanel
 			selectedSpreadLabel.setText("Buy " + GpFormat.formatGp(entry.getLatestHigh())
 				+ "  |  Sell " + GpFormat.formatGp(entry.getLatestLow())
 				+ "  |  24h " + GpFormat.formatSignedPercent(entry.getChangePercent()));
+			if (entry.getLatestHigh() > 0L && entry.getLatestLow() > 0L)
+			{
+				long margin = GeTaxCalculator.postTaxFlipMargin(selectedItemId, entry.getLatestHigh(), entry.getLatestLow());
+				selectedMarginLabel.setText("Flip margin: " + GpFormat.formatSignedGp(margin) + " (after 2% tax)");
+				selectedMarginLabel.setForeground(margin > 0L ? ACCENT_GREEN : (margin < 0L ? ACCENT_CORAL : TEXT_DIM));
+			}
+			else
+			{
+				selectedMarginLabel.setText(" ");
+			}
 		}
 		else
 		{
 			selectedPriceLabel.setText("Live: unavailable" + bankTxt);
 			selectedSpreadLabel.setText("Waiting for OSRS Wiki price feed");
+			selectedMarginLabel.setText(" ");
 		}
 	}
 
 	private void setConditionSelection(AlertCondition condition)
 	{
 		selectedCondition = condition;
-		boolean isSell = condition == AlertCondition.SELL_ABOVE;
-		sellAboveBtn.setBackground(isSell ? new Color(36, 78, 52) : BTN_BG);
-		sellAboveBtn.setForeground(isSell ? ACCENT_GREEN : TEXT_MUTED);
-		buyBelowBtn.setBackground(!isSell ? new Color(36, 62, 94) : BTN_BG);
-		buyBelowBtn.setForeground(!isSell ? ACCENT_BLUE : TEXT_MUTED);
+		styleConditionButton(sellAboveBtn, condition == AlertCondition.SELL_ABOVE, new Color(36, 78, 52), ACCENT_GREEN);
+		styleConditionButton(buyBelowBtn, condition == AlertCondition.BUY_BELOW, new Color(36, 62, 94), ACCENT_BLUE);
+		styleConditionButton(moveUpPctBtn, condition == AlertCondition.MOVE_UP_PCT, new Color(36, 78, 52), ACCENT_GREEN);
+		styleConditionButton(moveDownPctBtn, condition == AlertCondition.MOVE_DOWN_PCT, new Color(36, 62, 94), ACCENT_BLUE);
+
+		boolean isPct = condition.isPercentCondition();
+		targetFieldLabel.setText(isPct ? "Target 24h Move (%)" : "Target Price (GP)");
+		targetGpField.setPlaceholder(isPct ? "Percent move (e.g. 5 or 12.5)" : "Target GP (e.g. 680k, 1.5m)");
+
+		rebuildPresetButtons();
 		updateParsedTargetHint();
+		updateSparklineTargetLine();
+	}
+
+	private static void styleConditionButton(JButton btn, boolean active, Color activeBg, Color activeFg)
+	{
+		btn.setBackground(active ? activeBg : BTN_BG);
+		btn.setForeground(active ? activeFg : TEXT_MUTED);
 	}
 
 	private void updateOnlyBankedToggleStyle()
@@ -1459,13 +2164,47 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		onlyBankedToggle.setForeground(selectedOnlyWhenBanked ? TEXT_PRIMARY : TEXT_MUTED);
 	}
 
+	private void updateOneShotToggleStyle()
+	{
+		oneShotToggle.setText(selectedOneShot ? "One-shot (auto-pause): ON" : "One-shot (auto-pause): OFF");
+		oneShotToggle.setBackground(selectedOneShot ? TAB_ACTIVE_BG : BTN_BG);
+		oneShotToggle.setForeground(selectedOneShot ? TEXT_PRIMARY : TEXT_MUTED);
+	}
+
 	private void updateParsedTargetHint()
 	{
 		String raw = targetGpField.getText();
+		if (selectedCondition.isPercentCondition())
+		{
+			if (raw == null || raw.trim().isEmpty())
+			{
+				parsedTargetHint.setText("Enter percentage threshold (e.g. 5 or 12.5)");
+				parsedTargetHint.setForeground(TEXT_DIM);
+				taxHintLabel.setVisible(false);
+				return;
+			}
+			double parsedPct = parsePositivePercent(raw);
+			if (parsedPct <= 0.0)
+			{
+				parsedTargetHint.setText("Enter a positive % (0.1 to 1000)");
+				parsedTargetHint.setForeground(ACCENT_CORAL);
+				taxHintLabel.setVisible(false);
+				return;
+			}
+			boolean isUp = selectedCondition == AlertCondition.MOVE_UP_PCT;
+			String op = isUp ? ">=" : "<=";
+			double signedTarget = isUp ? parsedPct : -parsedPct;
+			parsedTargetHint.setText("Alert when 24h " + op + " " + GpFormat.formatSignedPercent(signedTarget) + " (fresh quotes)");
+			parsedTargetHint.setForeground(TEXT_MUTED);
+			taxHintLabel.setVisible(false);
+			return;
+		}
+
 		if (raw == null || raw.trim().isEmpty())
 		{
 			parsedTargetHint.setText("Accepts shorthand: 680k, 1.5m, 2.2b");
 			parsedTargetHint.setForeground(TEXT_DIM);
+			taxHintLabel.setVisible(false);
 			return;
 		}
 		long parsed = GpFormat.parseGp(raw);
@@ -1473,13 +2212,14 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		{
 			parsedTargetHint.setText("Enter a positive GP amount (e.g. 680k, 1.5m)");
 			parsedTargetHint.setForeground(ACCENT_CORAL);
+			taxHintLabel.setVisible(false);
 			return;
 		}
 		String op = selectedCondition == AlertCondition.SELL_ABOVE ? ">=" : "<=";
 		PriceBasis basis = plugin.getConfig().priceBasis();
 		String basisName = basis != null ? basis.getDisplayName() : "Wiki Mid";
 		String summary = "Alert " + op + " " + String.format(Locale.US, "%,d gp", parsed) + " (" + basisName + ")";
-		long live = resolveLivePrice(selectedItemId);
+		long live = resolveLivePrice(selectedItemId, selectedCondition);
 		if (live > 0L)
 		{
 			double diffPct = ((double) (parsed - live) * 100.0) / (double) live;
@@ -1487,6 +2227,18 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		}
 		parsedTargetHint.setText(summary);
 		parsedTargetHint.setForeground(TEXT_MUTED);
+
+		if (selectedCondition == AlertCondition.SELL_ABOVE)
+		{
+			long tax = GeTaxCalculator.taxPerItem(selectedItemId, parsed);
+			long net = GeTaxCalculator.netSellPerItem(selectedItemId, parsed);
+			taxHintLabel.setText("Net after 2% tax: " + GpFormat.formatGp(net) + " gp (-" + GpFormat.formatGp(tax) + ")");
+			taxHintLabel.setVisible(true);
+		}
+		else
+		{
+			taxHintLabel.setVisible(false);
+		}
 	}
 
 	private void commitAlertFromForm()
@@ -1496,31 +2248,105 @@ public class BankGePriceAlertsPanel extends PluginPanel
 			setStatusMessage("Search and select an item first", true);
 			return;
 		}
-		long target = GpFormat.parseGp(targetGpField.getText());
-		if (target <= 0L)
+
+		long targetPrice = 1L;
+		double targetPercent = 0.0;
+		String summaryTarget;
+
+		if (selectedCondition.isPercentCondition())
 		{
-			setStatusMessage("Enter a valid target GP (e.g. 680k or 1.5m)", true);
-			return;
+			targetPercent = parsePositivePercent(targetGpField.getText());
+			if (targetPercent <= 0.0)
+			{
+				setStatusMessage("Enter a valid % move (e.g. 5 or 12.5)", true);
+				return;
+			}
+			boolean isUp = selectedCondition == AlertCondition.MOVE_UP_PCT;
+			String op = isUp ? ">=" : "<=";
+			summaryTarget = "24h " + op + " " + GpFormat.formatSignedPercent(isUp ? targetPercent : -targetPercent);
 		}
+		else
+		{
+			targetPrice = GpFormat.parseGp(targetGpField.getText());
+			if (targetPrice <= 0L)
+			{
+				setStatusMessage("Enter a valid target GP (e.g. 680k or 1.5m)", true);
+				return;
+			}
+			String op = selectedCondition == AlertCondition.SELL_ABOVE ? ">=" : "<=";
+			summaryTarget = op + " " + GpFormat.formatGp(targetPrice);
+		}
+
 		boolean wasEdit = editingRuleId != null;
 		String itemName = selectedItemName;
-		AlertCondition cond = selectedCondition;
-		plugin.saveAlert(editingRuleId, selectedItemId, itemName, cond, target, selectedOnlyWhenBanked);
+		plugin.saveAlert(
+			editingRuleId,
+			selectedItemId,
+			itemName,
+			selectedCondition,
+			targetPrice,
+			targetPercent,
+			selectedOnlyWhenBanked,
+			selectedOneShot
+		);
 
-		String op = cond == AlertCondition.SELL_ABOVE ? ">=" : "<=";
-		setStatusMessage((wasEdit ? "Updated: " : "Added: ") + itemName + " " + op + " " + GpFormat.formatGp(target), false);
+		setStatusMessage((wasEdit ? "Updated: " : "Added: ") + itemName + " " + summaryTarget, false);
 		resetWatchEditor();
 		switchTab(TAB_ALERTS, true);
 	}
 
-	private long resolveLivePrice(int itemId)
+	private long resolveLivePrice(int itemId, AlertCondition condition)
 	{
 		if (itemId <= 0)
 		{
 			return 0L;
 		}
 		WikiPriceEntry entry = plugin.getWikiPrice(itemId);
-		return entry != null ? entry.getLatestMid() : 0L;
+		if (entry == null)
+		{
+			return 0L;
+		}
+		if (condition == null || condition.isPercentCondition())
+		{
+			return entry.getLatestMid();
+		}
+		PriceBasis basis = plugin.getConfig().priceBasis();
+		return entry.getPriceForAlert(condition, basis);
+	}
+
+	private static double parsePositivePercent(@Nullable String raw)
+	{
+		if (raw == null)
+		{
+			return -1.0;
+		}
+		String cleaned = raw.trim().replace("%", "").replace("+", "").trim();
+		if (cleaned.isEmpty())
+		{
+			return -1.0;
+		}
+		try
+		{
+			double val = Math.abs(Double.parseDouble(cleaned));
+			if (!Double.isFinite(val) || val < 0.1 || val > 1000.0)
+			{
+				return -1.0;
+			}
+			return val;
+		}
+		catch (NumberFormatException ex)
+		{
+			return -1.0;
+		}
+	}
+
+	private static String formatCleanPercentInput(double pct)
+	{
+		if (Math.abs(pct - Math.rint(pct)) < 0.001)
+		{
+			return Long.toString(Math.round(pct));
+		}
+		return String.format(Locale.US, "%.1f", pct);
 	}
 
 	private void copyToClipboard(String text)
@@ -1549,6 +2375,14 @@ public class BankGePriceAlertsPanel extends PluginPanel
 
 	private void bindScaledIcon(JLabel label, int itemId, int maxW, int maxH)
 	{
+		String cacheKey = itemId + ":" + maxW + "x" + maxH;
+		ImageIcon cached = scaledIconCache.get(cacheKey);
+		if (cached != null)
+		{
+			label.setIcon(cached);
+			return;
+		}
+
 		AsyncBufferedImage img = itemManager.getImage(itemId);
 		if (img == null)
 		{
@@ -1561,6 +2395,12 @@ public class BankGePriceAlertsPanel extends PluginPanel
 			{
 				return;
 			}
+			ImageIcon hit = scaledIconCache.get(cacheKey);
+			if (hit != null)
+			{
+				label.setIcon(hit);
+				return;
+			}
 			int w = img.getWidth();
 			int h = img.getHeight();
 			if (w <= 0 || h <= 0)
@@ -1571,7 +2411,9 @@ public class BankGePriceAlertsPanel extends PluginPanel
 			int scaledW = Math.max(1, (int) Math.round(w * scale));
 			int scaledH = Math.max(1, (int) Math.round(h * scale));
 			Image scaled = img.getScaledInstance(scaledW, scaledH, Image.SCALE_SMOOTH);
-			label.setIcon(new ImageIcon(scaled));
+			ImageIcon icon = new ImageIcon(scaled);
+			scaledIconCache.put(cacheKey, icon);
+			label.setIcon(icon);
 		};
 		apply.run();
 		img.onLoaded(() -> SwingUtilities.invokeLater(apply));
@@ -1672,7 +2514,7 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		btn.setFocusPainted(false);
 		btn.setBorderPainted(false);
 		btn.setOpaque(true);
-		btn.setMargin(new java.awt.Insets(3, 6, 3, 6));
+		btn.setMargin(new Insets(3, 6, 3, 6));
 		btn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
 		btn.addMouseListener(new MouseAdapter()
 		{
@@ -1759,7 +2601,7 @@ public class BankGePriceAlertsPanel extends PluginPanel
 
 	private static final class PlaceholderTextField extends JTextField
 	{
-		private final String placeholder;
+		private String placeholder;
 
 		PlaceholderTextField(String placeholder)
 		{
@@ -1772,6 +2614,12 @@ public class BankGePriceAlertsPanel extends PluginPanel
 				BorderFactory.createLineBorder(CARD_BORDER),
 				new EmptyBorder(4, 6, 4, 6)
 			));
+		}
+
+		void setPlaceholder(String placeholder)
+		{
+			this.placeholder = placeholder;
+			repaint();
 		}
 
 		@Override

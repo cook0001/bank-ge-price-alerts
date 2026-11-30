@@ -1,14 +1,20 @@
 package com.bankgepricealerts.logic;
 
+import com.bankgepricealerts.model.PriceTimeseriesPoint;
+import com.bankgepricealerts.model.SparklineRange;
 import com.bankgepricealerts.model.WikiPriceEntry;
 import com.google.gson.Gson;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonSyntaxException;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import javax.inject.Inject;
@@ -26,6 +32,7 @@ public class WikiPriceClient
 {
 	public static final String LATEST_URL = "https://prices.runescape.wiki/api/v1/osrs/latest";
 	public static final String DAILY_24H_URL = "https://prices.runescape.wiki/api/v1/osrs/24h";
+	public static final String TIMESERIES_URL = "https://prices.runescape.wiki/api/v1/osrs/timeseries";
 	public static final String USER_AGENT =
 		"Bank GE Price Alerts - RuneLite Plugin by Daniel Cook (github.com/cook0001/bank-ge-price-alerts)";
 
@@ -68,6 +75,71 @@ public class WikiPriceClient
 		Map<Integer, LatestQuote> latest = parseLatestJson(gson, latestBody);
 		Map<Integer, DailyQuote> daily = parse24hJson(gson, dailyBody);
 		return mergeSnapshots(latest, daily);
+	}
+
+	/**
+	 * Fetches OSRS Wiki /timeseries points for one item on a background thread.
+	 * Never call on the RuneLite client thread or Swing EDT.
+	 */
+	public List<PriceTimeseriesPoint> fetchTimeseries(int itemId, SparklineRange range, long nowEpochSec) throws IOException
+	{
+		if (itemId <= 0 || range == null)
+		{
+			return Collections.emptyList();
+		}
+		String url = TIMESERIES_URL + "?timestep=" + range.getTimestep() + "&id=" + itemId;
+		String body = httpGet(url);
+		long minTimestampSec = nowEpochSec > range.getWindowSeconds()
+			? nowEpochSec - range.getWindowSeconds()
+			: 0L;
+		return parseTimeseriesJson(gson, body, minTimestampSec);
+	}
+
+	public static List<PriceTimeseriesPoint> parseTimeseriesJson(Gson gson, String json, long minTimestampSec)
+	{
+		if (json == null || json.trim().isEmpty())
+		{
+			return Collections.emptyList();
+		}
+		try
+		{
+			JsonObject root = gson.fromJson(json, JsonObject.class);
+			if (root == null || !root.has("data") || !root.get("data").isJsonArray())
+			{
+				return Collections.emptyList();
+			}
+			JsonArray arr = root.getAsJsonArray("data");
+			List<PriceTimeseriesPoint> points = new ArrayList<>(arr.size());
+			for (JsonElement el : arr)
+			{
+				if (el == null || !el.isJsonObject())
+				{
+					continue;
+				}
+				JsonObject obj = el.getAsJsonObject();
+				long ts = getLongOrZero(obj, "timestamp");
+				if (ts <= 0L || ts < minTimestampSec)
+				{
+					continue;
+				}
+				long avgHigh = getLongOrZero(obj, "avgHighPrice");
+				long avgLow = getLongOrZero(obj, "avgLowPrice");
+				if (avgHigh <= 0L && avgLow <= 0L)
+				{
+					continue;
+				}
+				long highVol = getLongOrZero(obj, "highPriceVolume");
+				long lowVol = getLongOrZero(obj, "lowPriceVolume");
+				points.add(new PriceTimeseriesPoint(ts, avgHigh, avgLow, highVol, lowVol));
+			}
+			points.sort(Comparator.comparingLong(PriceTimeseriesPoint::getTimestampSec));
+			return Collections.unmodifiableList(points);
+		}
+		catch (JsonSyntaxException ex)
+		{
+			log.warn("Failed to parse OSRS Wiki timeseries payload", ex);
+			return Collections.emptyList();
+		}
 	}
 
 	private String httpGet(String url) throws IOException

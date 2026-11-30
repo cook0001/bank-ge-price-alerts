@@ -75,6 +75,8 @@ public final class BankMoverAnalyzer
 		boolean triggered;
 		boolean inCooldown;
 		double distancePercent;
+		double currentChangePercent;
+		boolean staleQuoteBlocked;
 		PriceBasis priceBasis;
 
 		public boolean shouldNotifyNow()
@@ -87,6 +89,8 @@ public final class BankMoverAnalyzer
 	{
 		SELL_ALERT,
 		BUY_ALERT,
+		PCT_UP_ALERT,
+		PCT_DOWN_ALERT,
 		MOVER_GAIN,
 		MOVER_LOSS
 	}
@@ -102,6 +106,7 @@ public final class BankMoverAnalyzer
 		long latestHigh;
 		long latestLow;
 		long targetPrice;
+		double targetPercent;
 		double changePercent;
 		long stackDeltaGp;
 		int bankQuantity;
@@ -117,6 +122,8 @@ public final class BankMoverAnalyzer
 		int bankedUniqueCount;
 		int placeholderCount;
 		int staleSkippedCount;
+		int staleOrLowVolDeltaCount;
+		long staleOrLowVolDeltaGp;
 		long totalBankGeValue;
 		long totalBank24hDeltaGp;
 		double totalBank24hDeltaPercent;
@@ -126,14 +133,16 @@ public final class BankMoverAnalyzer
 		List<BankMoverItem> movers;
 		List<AlertEvaluation> alertEvaluations;
 		Map<Integer, BankOverlayTag> alertHighlights;
+		Map<Integer, BankOverlayTag> placeholderBuyHighlights;
 		Map<Integer, BankOverlayTag> moverHighlights;
 
 		public static BankMarketReport empty()
 		{
 			return new BankMarketReport(
-				false, false, 0, 0, 0, 0L, 0L, 0.0, 0, 0, 0,
+				false, false, 0, 0, 0, 0, 0L, 0L, 0L, 0.0, 0, 0, 0,
 				Collections.emptyList(),
 				Collections.emptyList(),
+				Collections.emptyMap(),
 				Collections.emptyMap(),
 				Collections.emptyMap()
 			);
@@ -164,6 +173,8 @@ public final class BankMoverAnalyzer
 		int qualifyingGainers = 0;
 		int qualifyingLosers = 0;
 		int staleSkipped = 0;
+		int staleOrLowVolDeltaCount = 0;
+		long staleOrLowVolDeltaGp = 0L;
 
 		List<BankMoverItem> movers = new ArrayList<>();
 		Map<Integer, BankOverlayTag> moverHighlights = new LinkedHashMap<>();
@@ -191,11 +202,18 @@ public final class BankMoverAnalyzer
 			long stackDelta = safeMultiply(unitChange, qty);
 			double pct = price.getChangePercent();
 			long vol = price.getVolume24h();
+			boolean freshQuote = price.isQuoteFresh(nowEpochSec, params.getMaxQuoteAgeSec());
 
 			if (avg24h > 0L)
 			{
 				totalBaseline24h = safeAdd(totalBaseline24h, safeMultiply(avg24h, qty));
 				totalDeltaGp = safeAdd(totalDeltaGp, stackDelta);
+
+				if (vol < params.getMinDailyVolume() || !freshQuote)
+				{
+					staleOrLowVolDeltaCount++;
+					staleOrLowVolDeltaGp = safeAdd(staleOrLowVolDeltaGp, stackDelta);
+				}
 			}
 
 			boolean passesValueAndVol = stackValue >= params.getMinStackValueGp()
@@ -204,7 +222,7 @@ public final class BankMoverAnalyzer
 
 			if (passesValueAndVol)
 			{
-				if (!price.isQuoteFresh(nowEpochSec, params.getMaxQuoteAgeSec()))
+				if (!freshQuote)
 				{
 					staleSkipped++;
 					continue;
@@ -243,6 +261,7 @@ public final class BankMoverAnalyzer
 							price.getLatestHigh(),
 							price.getLatestLow(),
 							0L,
+							0.0,
 							pct,
 							stackDelta,
 							qty,
@@ -261,6 +280,7 @@ public final class BankMoverAnalyzer
 							price.getLatestHigh(),
 							price.getLatestLow(),
 							0L,
+							0.0,
 							pct,
 							stackDelta,
 							qty,
@@ -279,29 +299,53 @@ public final class BankMoverAnalyzer
 
 		List<AlertEvaluation> evaluations = new ArrayList<>(safeRules.size());
 		Map<Integer, BankOverlayTag> alertHighlights = new LinkedHashMap<>();
+		Map<Integer, BankOverlayTag> placeholderBuyHighlights = new LinkedHashMap<>();
 		int triggeredCount = 0;
 
 		for (PriceAlertRule rule : safeRules)
 		{
 			WikiPriceEntry price = safePrices.get(rule.getItemId());
-			long currentPrice = price != null ? price.getPriceForAlert(rule.getCondition(), basis) : 0L;
+			AlertCondition cond = rule.getCondition();
 			long latestHigh = price != null ? price.getLatestHigh() : 0L;
 			long latestLow = price != null ? price.getLatestLow() : 0L;
 			double pct = price != null ? price.getChangePercent() : 0.0;
 			int bankQty = safeBank.getOrDefault(rule.getItemId(), 0);
 			boolean isPlaceholder = bankQty <= 0 && safePlaceholders.contains(rule.getItemId());
 
-			boolean condMet = rule.isConditionMet(currentPrice);
+			long currentPrice;
+			boolean condMet;
+			boolean staleQuoteBlocked = false;
+			double distancePct = 0.0;
+
+			if (cond.isPercentCondition())
+			{
+				currentPrice = price != null ? price.getLatestMid() : 0L;
+				boolean has24h = price != null && price.hasValidLatest() && price.hasValid24h();
+				boolean fresh = has24h && price.isQuoteFresh(nowEpochSec, params.getMaxQuoteAgeSec());
+				staleQuoteBlocked = has24h && !fresh;
+				condMet = fresh && rule.isPercentConditionMet(pct);
+				if (has24h)
+				{
+					double targetPct = rule.getTargetPercent();
+					distancePct = cond == AlertCondition.MOVE_UP_PCT
+						? (pct - targetPct)
+						: ((-pct) - targetPct);
+				}
+			}
+			else
+			{
+				currentPrice = price != null ? price.getPriceForAlert(cond, basis) : 0L;
+				condMet = rule.isConditionMet(currentPrice);
+				if (currentPrice > 0L && rule.getTargetPrice() > 0L)
+				{
+					distancePct = ((double) (currentPrice - rule.getTargetPrice()) * 100.0) / (double) rule.getTargetPrice();
+				}
+			}
+
 			boolean bankOk = !rule.isOnlyWhenBanked() || bankQty > 0;
 			boolean triggered = rule.isEnabled() && condMet && bankOk;
 			boolean inCooldown = rule.getLastTriggeredEpochMs() > 0L
 				&& (params.getNowEpochMs() - rule.getLastTriggeredEpochMs()) < params.getCooldownMs();
-
-			double distancePct = 0.0;
-			if (currentPrice > 0L && rule.getTargetPrice() > 0L)
-			{
-				distancePct = ((double) (currentPrice - rule.getTargetPrice()) * 100.0) / (double) rule.getTargetPrice();
-			}
 
 			AlertEvaluation eval = new AlertEvaluation(
 				rule,
@@ -315,6 +359,8 @@ public final class BankMoverAnalyzer
 				triggered,
 				inCooldown,
 				distancePct,
+				pct,
+				staleQuoteBlocked,
 				basis
 			);
 			evaluations.add(eval);
@@ -322,12 +368,10 @@ public final class BankMoverAnalyzer
 			if (triggered)
 			{
 				triggeredCount++;
-				OverlayTagKind kind = rule.getCondition() == AlertCondition.SELL_ABOVE
-					? OverlayTagKind.SELL_ALERT
-					: OverlayTagKind.BUY_ALERT;
-				String badge = kind == OverlayTagKind.SELL_ALERT ? "SELL" : "BUY";
+				OverlayTagKind kind = tagKindForCondition(cond);
+				String badge = badgeForCondition(cond, pct);
 				long stackDelta = price != null && bankQty > 0 ? safeMultiply(price.getUnitChangeGp(), bankQty) : 0L;
-				alertHighlights.putIfAbsent(rule.getItemId(), new BankOverlayTag(
+				BankOverlayTag candidate = new BankOverlayTag(
 					rule.getItemId(),
 					rule.getItemName(),
 					kind,
@@ -335,12 +379,18 @@ public final class BankMoverAnalyzer
 					currentPrice,
 					latestHigh,
 					latestLow,
-					rule.getTargetPrice(),
+					cond.isPercentCondition() ? 0L : rule.getTargetPrice(),
+					cond.isPercentCondition() ? rule.getTargetPercent() : 0.0,
 					pct,
 					stackDelta,
 					bankQty,
-					basis
-				));
+					cond.isPercentCondition() ? null : basis
+				);
+				mergeAlertHighlight(alertHighlights, candidate);
+				if (cond == AlertCondition.BUY_BELOW)
+				{
+					mergePlaceholderBuyHighlight(placeholderBuyHighlights, candidate);
+				}
 			}
 		}
 
@@ -356,6 +406,8 @@ public final class BankMoverAnalyzer
 			safeBank.size(),
 			safePlaceholders.size(),
 			staleSkipped,
+			staleOrLowVolDeltaCount,
+			staleOrLowVolDeltaGp,
 			totalValue,
 			totalDeltaGp,
 			overallPct,
@@ -365,8 +417,97 @@ public final class BankMoverAnalyzer
 			Collections.unmodifiableList(movers),
 			Collections.unmodifiableList(evaluations),
 			Collections.unmodifiableMap(alertHighlights),
+			Collections.unmodifiableMap(placeholderBuyHighlights),
 			Collections.unmodifiableMap(moverHighlights)
 		);
+	}
+
+	private static OverlayTagKind tagKindForCondition(AlertCondition cond)
+	{
+		switch (cond)
+		{
+			case SELL_ABOVE:
+				return OverlayTagKind.SELL_ALERT;
+			case BUY_BELOW:
+				return OverlayTagKind.BUY_ALERT;
+			case MOVE_UP_PCT:
+				return OverlayTagKind.PCT_UP_ALERT;
+			case MOVE_DOWN_PCT:
+			default:
+				return OverlayTagKind.PCT_DOWN_ALERT;
+		}
+	}
+
+	private static String badgeForCondition(AlertCondition cond, double changePct)
+	{
+		switch (cond)
+		{
+			case SELL_ABOVE:
+				return "SELL";
+			case BUY_BELOW:
+				return "BUY";
+			case MOVE_UP_PCT:
+			case MOVE_DOWN_PCT:
+			default:
+				return GpFormat.formatShortBadgePercent(changePct);
+		}
+	}
+
+	private static void mergeAlertHighlight(Map<Integer, BankOverlayTag> highlights, BankOverlayTag candidate)
+	{
+		BankOverlayTag existing = highlights.get(candidate.getItemId());
+		if (existing == null || shouldReplaceAlertTag(existing, candidate))
+		{
+			highlights.put(candidate.getItemId(), candidate);
+		}
+	}
+
+	private static void mergePlaceholderBuyHighlight(Map<Integer, BankOverlayTag> buyHighlights, BankOverlayTag candidate)
+	{
+		BankOverlayTag existing = buyHighlights.get(candidate.getItemId());
+		if (existing == null || candidate.getTargetPrice() < existing.getTargetPrice())
+		{
+			buyHighlights.put(candidate.getItemId(), candidate);
+		}
+	}
+
+	private static boolean shouldReplaceAlertTag(BankOverlayTag existing, BankOverlayTag candidate)
+	{
+		int existingRank = alertKindPriority(existing.getKind());
+		int candidateRank = alertKindPriority(candidate.getKind());
+		if (candidateRank != existingRank)
+		{
+			return candidateRank < existingRank;
+		}
+		switch (candidate.getKind())
+		{
+			case SELL_ALERT:
+				return candidate.getTargetPrice() > existing.getTargetPrice();
+			case BUY_ALERT:
+				return candidate.getTargetPrice() < existing.getTargetPrice();
+			case PCT_UP_ALERT:
+			case PCT_DOWN_ALERT:
+				return candidate.getTargetPercent() > existing.getTargetPercent();
+			default:
+				return false;
+		}
+	}
+
+	private static int alertKindPriority(OverlayTagKind kind)
+	{
+		switch (kind)
+		{
+			case SELL_ALERT:
+				return 0;
+			case BUY_ALERT:
+				return 1;
+			case PCT_UP_ALERT:
+				return 2;
+			case PCT_DOWN_ALERT:
+				return 3;
+			default:
+				return 4;
+		}
 	}
 
 	private static void sortMovers(List<BankMoverItem> movers, @Nullable MoverSortMode mode)
