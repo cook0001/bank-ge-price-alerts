@@ -40,9 +40,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -216,7 +214,7 @@ public class BankGePriceAlertsPlugin extends Plugin
 	}
 
 	@Override
-	protected void startUp()
+	protected void startUp() throws Exception
 	{
 		final long startGen = sessionGen.incrementAndGet();
 		running = true;
@@ -303,42 +301,15 @@ public class BankGePriceAlertsPlugin extends Plugin
 		});
 	}
 
-	private BankGePriceAlertsPanel createPanelOnEdt()
+	private BankGePriceAlertsPanel createPanelOnEdt() throws Exception
 	{
 		if (SwingUtilities.isEventDispatchThread())
 		{
 			return new BankGePriceAlertsPanel(this, itemManager);
 		}
-		CompletableFuture<BankGePriceAlertsPanel> future = new CompletableFuture<>();
-		SwingUtilities.invokeLater(() ->
-		{
-			try
-			{
-				future.complete(new BankGePriceAlertsPanel(this, itemManager));
-			}
-			catch (Throwable ex)
-			{
-				future.completeExceptionally(ex);
-			}
-		});
-		try
-		{
-			return future.get();
-		}
-		catch (InterruptedException ex)
-		{
-			Thread.currentThread().interrupt();
-			throw new IllegalStateException("Interrupted while initializing Bank GE Price Alerts panel", ex);
-		}
-		catch (ExecutionException ex)
-		{
-			Throwable cause = ex.getCause();
-			if (cause instanceof RuntimeException)
-			{
-				throw (RuntimeException) cause;
-			}
-			throw new IllegalStateException("Failed to initialize Bank GE Price Alerts panel", cause);
-		}
+		final BankGePriceAlertsPanel[] holder = new BankGePriceAlertsPanel[1];
+		SwingUtilities.invokeAndWait(() -> holder[0] = new BankGePriceAlertsPanel(this, itemManager));
+		return holder[0];
 	}
 
 	@Override
