@@ -42,10 +42,18 @@ public class GeTaxAndOfferTest
 		assertEquals(5_000_000L, GeTaxCalculator.taxPerItem(20997, 1_500_000_000L));
 		assertEquals(1_495_000_000L, GeTaxCalculator.netSellPerItem(20997, 1_500_000_000L));
 
-		// Old School Bonds are tax-exempt
+		// Old School Bonds and curated exempt items pay 0 tax
 		assertTrue(GeTaxCalculator.isTaxExempt(ItemID.OSRS_BOND, 14_000_000L));
+		assertTrue(GeTaxCalculator.isTaxExempt(ItemID.BOUGHT_OSRS_BOND, 14_000_000L));
 		assertEquals(0L, GeTaxCalculator.taxPerItem(ItemID.OSRS_BOND, 14_000_000L));
+		assertEquals(0L, GeTaxCalculator.taxPerItem(ItemID.BOUGHT_OSRS_BOND, 14_000_000L));
 		assertEquals(14_000_000L, GeTaxCalculator.netSellPerItem(ItemID.OSRS_BOND, 14_000_000L));
+		assertTrue(GeTaxCalculator.isTaxExempt(ItemID.POH_TABLET_VARROCKTELEPORT, 500L));
+		assertTrue(GeTaxCalculator.isTaxExempt(ItemID.HAMMER, 100L));
+		assertTrue(GeTaxCalculator.isTaxExempt(ItemID.LOBSTER, 250L));
+		assertTrue(GeTaxCalculator.isTaxExempt(ItemID.BRONZE_ARROW, 100L));
+		assertTrue(GeTaxCalculator.isTaxExempt(ItemID.WATERING_CAN_8, 500L));
+		assertEquals(0L, GeTaxCalculator.taxPerItem(ItemID.POH_TABLET_VARROCKTELEPORT, 500L));
 
 		// Stack proceeds & post-tax flip margin
 		assertEquals(3_234_000L, GeTaxCalculator.netSellStack(4151, 1_650_000L, 2));
@@ -104,5 +112,41 @@ public class GeTaxAndOfferTest
 		GeOfferEvaluation e3 = report.getEvaluations().get(3);
 		assertEquals(OfferStatus.COMPETITIVE, e3.getStatus());
 		assertFalse(e3.isFlagged());
+	}
+
+	@Test
+	public void enforcesQuoteAgeAndTracksCompletedBuys()
+	{
+		long nowMs = 1_700_000_000_000L;
+		long nowSec = nowMs / 1000L;
+		long maxAgeSec = 24L * 3600L;
+
+		Map<Integer, WikiPriceEntry> prices = new HashMap<>();
+		prices.put(4151, new WikiPriceEntry(4151, 1_500_000L, 1_450_000L, nowSec - 30L * 3600L, nowSec - 30L * 3600L, 1_475_000L, 1_475_000L, 50L, 50L));
+		prices.put(385, new WikiPriceEntry(385, 800L, 780L, nowSec - 60L, nowSec - 60L, 790L, 790L, 500L, 500L));
+
+		GeOfferSnapshot staleSell = new GeOfferSnapshot(0, 4151, "Abyssal whip", OfferSide.SELL, OfferProgress.ACTIVE, 1_650_000L, 0, 1, 0L);
+		GeOfferSnapshot completedBuy = new GeOfferSnapshot(1, 385, "Shark", OfferSide.BUY, OfferProgress.COMPLETED, 790L, 500, 500, 395_000L);
+
+		GeOffersReport report = GeOfferAnalyzer.analyze(
+			Arrays.asList(staleSell, completedBuy),
+			prices,
+			nowMs,
+			30 * 60_000L,
+			Collections.emptyMap(),
+			maxAgeSec
+		);
+
+		assertEquals(1, report.getActiveCount());
+		assertEquals(0, report.getUndercutCount());
+		assertEquals(1, report.getCompletedCount());
+
+		GeOfferEvaluation doneEval = report.getEvaluations().get(0);
+		assertEquals(OfferStatus.COMPLETED, doneEval.getStatus());
+		assertEquals(OfferSide.BUY, doneEval.getOffer().getSide());
+
+		GeOfferEvaluation staleEval = report.getEvaluations().get(1);
+		assertEquals(OfferStatus.NO_PRICE, staleEval.getStatus());
+		assertFalse(staleEval.isShouldNotifyNow());
 	}
 }

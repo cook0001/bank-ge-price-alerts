@@ -67,9 +67,21 @@ public final class GeOfferAnalyzer
 		long cooldownMs,
 		Map<String, Long> lastNotifiedByOfferKey)
 	{
+		return analyze(offers, prices, nowEpochMs, cooldownMs, lastNotifiedByOfferKey, 0L);
+	}
+
+	public static GeOffersReport analyze(
+		List<GeOfferSnapshot> offers,
+		Map<Integer, WikiPriceEntry> prices,
+		long nowEpochMs,
+		long cooldownMs,
+		Map<String, Long> lastNotifiedByOfferKey,
+		long maxQuoteAgeSec)
+	{
 		List<GeOfferSnapshot> safeOffers = offers != null ? offers : Collections.emptyList();
 		Map<Integer, WikiPriceEntry> safePrices = prices != null ? prices : Collections.emptyMap();
 		Map<String, Long> safeNotified = lastNotifiedByOfferKey != null ? lastNotifiedByOfferKey : Collections.emptyMap();
+		long nowEpochSec = nowEpochMs / 1000L;
 
 		List<GeOfferEvaluation> evaluations = new ArrayList<>(safeOffers.size());
 		int activeCount = 0;
@@ -83,8 +95,17 @@ public final class GeOfferAnalyzer
 				continue;
 			}
 			WikiPriceEntry wiki = safePrices.get(offer.getItemId());
-			long wikiHigh = wiki != null ? wiki.getLatestHigh() : 0L;
-			long wikiLow = wiki != null ? wiki.getLatestLow() : 0L;
+			long wikiHigh = 0L;
+			long wikiLow = 0L;
+			if (wiki != null)
+			{
+				boolean highFresh = maxQuoteAgeSec <= 0L
+					|| (wiki.getLatestHighTime() > 0L && (nowEpochSec - wiki.getLatestHighTime()) <= maxQuoteAgeSec);
+				boolean lowFresh = maxQuoteAgeSec <= 0L
+					|| (wiki.getLatestLowTime() > 0L && (nowEpochSec - wiki.getLatestLowTime()) <= maxQuoteAgeSec);
+				wikiHigh = highFresh ? wiki.getLatestHigh() : 0L;
+				wikiLow = lowFresh ? wiki.getLatestLow() : 0L;
+			}
 
 			long netUnit = 0L;
 			long netRemaining = 0L;

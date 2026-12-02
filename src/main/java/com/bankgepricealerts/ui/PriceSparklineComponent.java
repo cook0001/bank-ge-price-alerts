@@ -259,6 +259,8 @@ public class PriceSparklineComponent extends JPanel
 
 			long min = Long.MAX_VALUE;
 			long max = Long.MIN_VALUE;
+			long minTs = Long.MAX_VALUE;
+			long maxTs = Long.MIN_VALUE;
 			long first = 0L;
 			long last = 0L;
 			for (PriceTimeseriesPoint pt : points)
@@ -275,6 +277,12 @@ public class PriceSparklineComponent extends JPanel
 				last = mid;
 				min = Math.min(min, mid);
 				max = Math.max(max, mid);
+				long ts = pt.getTimestampSec();
+				if (ts > 0L)
+				{
+					minTs = Math.min(minTs, ts);
+					maxTs = Math.max(maxTs, ts);
+				}
 			}
 			if (first == 0L || min == Long.MAX_VALUE)
 			{
@@ -288,6 +296,8 @@ public class PriceSparklineComponent extends JPanel
 			int plotW = Math.max(1, w - padX * 2);
 			int plotH = Math.max(1, h - padY * 2);
 			long span = Math.max(1L, max - min);
+			boolean useTimestampX = maxTs > minTs && minTs != Long.MAX_VALUE;
+			long tsSpan = useTimestampX ? (maxTs - minTs) : 1L;
 
 			Color lineColor = last > first ? ACCENT_GREEN : (last < first ? ACCENT_CORAL : ACCENT_BLUE);
 			Color fillColor = new Color(lineColor.getRed(), lineColor.getGreen(), lineColor.getBlue(), 34);
@@ -299,12 +309,16 @@ public class PriceSparklineComponent extends JPanel
 
 			for (int i = 0; i < n; i++)
 			{
-				long mid = points.get(i).getMid();
+				PriceTimeseriesPoint pt = points.get(i);
+				long mid = pt.getMid();
 				if (mid <= 0L)
 				{
 					continue;
 				}
-				int x = padX + (int) Math.round(((double) i / (double) Math.max(1, n - 1)) * plotW);
+				double xRatio = (useTimestampX && pt.getTimestampSec() > 0L)
+					? (double) (pt.getTimestampSec() - minTs) / (double) tsSpan
+					: (double) i / (double) Math.max(1, n - 1);
+				int x = padX + (int) Math.round(xRatio * plotW);
 				double norm = max == min ? 0.5 : (double) (mid - min) / (double) span;
 				int y = padY + (int) Math.round((1.0 - norm) * plotH);
 				xs[count] = x;

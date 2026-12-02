@@ -40,12 +40,16 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import javax.annotation.Nullable;
 import javax.inject.Inject;
@@ -70,6 +74,7 @@ import net.runelite.api.events.MenuOpened;
 import net.runelite.api.events.VarbitChanged;
 import net.runelite.api.gameval.InterfaceID;
 import net.runelite.api.gameval.InventoryID;
+import net.runelite.api.gameval.ItemID;
 import net.runelite.api.gameval.VarbitID;
 import net.runelite.api.widgets.Widget;
 import net.runelite.client.Notifier;
@@ -100,6 +105,7 @@ public class BankGePriceAlertsPlugin extends Plugin
 {
 	private static final long MANUAL_REFRESH_COOLDOWN_MS = 60_000L;
 	private static final long TIMESERIES_TTL_MS = 5L * 60_000L;
+	private static final long RELOG_GE_BURST_SUPPRESS_MS = 3_000L;
 	private static final int MAX_TIMESERIES_CACHE = 60;
 	private static final Color CHAT_SELL_COLOR = new Color(74, 214, 124);
 	private static final Color CHAT_BUY_COLOR = new Color(77, 168, 255);
@@ -177,11 +183,14 @@ public class BankGePriceAlertsPlugin extends Plugin
 	private volatile String activeMoverFilter = "ALL";
 	private volatile String activeAlertFilter = "ALL";
 	private volatile int savedSelectedTab = 0;
+	private volatile boolean running = false;
+	private volatile long loggedInAtMs = 0L;
+	private final AtomicLong sessionGen = new AtomicLong(0L);
 
-	private ScheduledExecutorService scheduler;
-	private ScheduledFuture<?> scheduledPoll;
-	private BankGePriceAlertsPanel panel;
-	private NavigationButton navButton;
+	private volatile ScheduledExecutorService scheduler;
+	private volatile ScheduledFuture<?> scheduledPoll;
+	private volatile BankGePriceAlertsPanel panel;
+	private volatile NavigationButton navButton;
 
 	@Value
 	public static class SearchResultItem
@@ -209,6 +218,10 @@ public class BankGePriceAlertsPlugin extends Plugin
 	@Override
 	protected void startUp()
 	{
+		final long startGen = sessionGen.incrementAndGet();
+		running = true;
+		loggedInAtMs = client.getGameState() == GameState.LOGGED_IN ? System.currentTimeMillis() : 0L;
+
 		synchronized (stateLock)
 		{
 			alertRules.clear();
@@ -241,13 +254,14 @@ public class BankGePriceAlertsPlugin extends Plugin
 		bankPriceOverlay.refreshCachedColors();
 		overlayManager.add(bankPriceOverlay);
 
-		panel = new BankGePriceAlertsPanel(this, itemManager);
+		BankGePriceAlertsPanel createdPanel = createPanelOnEdt();
+		panel = createdPanel;
 		BufferedImage icon = ImageUtil.loadImageResource(getClass(), "icon.png");
 		navButton = NavigationButton.builder()
 			.tooltip("Bank GE Price Alerts")
 			.icon(icon)
 			.priority(6)
-			.panel(panel)
+			.panel(createdPanel)
 			.build();
 		clientToolbar.addNavigation(navButton);
 
@@ -261,6 +275,10 @@ public class BankGePriceAlertsPlugin extends Plugin
 
 		clientThread.invokeLater(() ->
 		{
+			if (!running || sessionGen.get() != startGen)
+			{
+				return;
+			}
 			if (client.getGameState() == GameState.LOGGED_IN)
 			{
 				refreshGeOffersOnClientThread(false);
@@ -285,30 +303,83 @@ public class BankGePriceAlertsPlugin extends Plugin
 		});
 	}
 
+	private BankGePriceAlertsPanel createPanelOnEdt()
+	{
+		if (SwingUtilities.isEventDispatchThread())
+		{
+			return new BankGePriceAlertsPanel(this, itemManager);
+		}
+		CompletableFuture<BankGePriceAlertsPanel> future = new CompletableFuture<>();
+		SwingUtilities.invokeLater(() ->
+		{
+			try
+			{
+				future.complete(new BankGePriceAlertsPanel(this, itemManager));
+			}
+			catch (Throwable ex)
+			{
+				future.completeExceptionally(ex);
+			}
+		});
+		try
+		{
+			return future.get();
+		}
+		catch (InterruptedException ex)
+		{
+			Thread.currentThread().interrupt();
+			throw new IllegalStateException("Interrupted while initializing Bank GE Price Alerts panel", ex);
+		}
+		catch (ExecutionException ex)
+		{
+			Throwable cause = ex.getCause();
+			if (cause instanceof RuntimeException)
+			{
+				throw (RuntimeException) cause;
+			}
+			throw new IllegalStateException("Failed to initialize Bank GE Price Alerts panel", cause);
+		}
+	}
+
 	@Override
 	protected void shutDown()
 	{
-		if (scheduledPoll != null)
+		running = false;
+		sessionGen.incrementAndGet();
+		wikiPriceClient.cancelActiveRequests();
+
+		ScheduledFuture<?> poll = scheduledPoll;
+		scheduledPoll = null;
+		if (poll != null)
 		{
-			scheduledPoll.cancel(true);
-			scheduledPoll = null;
+			poll.cancel(true);
 		}
-		if (scheduler != null)
+		ScheduledExecutorService exec = scheduler;
+		scheduler = null;
+		if (exec != null)
 		{
-			scheduler.shutdownNow();
-			scheduler = null;
+			exec.shutdownNow();
 		}
 
 		overlayManager.remove(bankPriceOverlay);
-		if (navButton != null)
+		NavigationButton nav = navButton;
+		navButton = null;
+		if (nav != null)
 		{
-			clientToolbar.removeNavigation(navButton);
-			navButton = null;
+			clientToolbar.removeNavigation(nav);
 		}
-		if (panel != null)
+		BankGePriceAlertsPanel p = panel;
+		panel = null;
+		if (p != null)
 		{
-			panel.dispose();
-			panel = null;
+			if (SwingUtilities.isEventDispatchThread())
+			{
+				p.dispose();
+			}
+			else
+			{
+				SwingUtilities.invokeLater(p::dispose);
+			}
 		}
 
 		synchronized (stateLock)
@@ -333,6 +404,7 @@ public class BankGePriceAlertsPlugin extends Plugin
 		latestGeReport = GeOffersReport.empty();
 		activeAccountHash = -1L;
 		accountMode = AccountMode.STANDARD;
+		loggedInAtMs = 0L;
 		lastErrorMessage = null;
 		fetchInProgress.set(false);
 	}
@@ -345,6 +417,7 @@ public class BankGePriceAlertsPlugin extends Plugin
 		{
 			boolean hadState = activeAccountHash != -1L;
 			activeAccountHash = -1L;
+			loggedInAtMs = 0L;
 			accountMode = AccountMode.STANDARD;
 			synchronized (stateLock)
 			{
@@ -369,6 +442,7 @@ public class BankGePriceAlertsPlugin extends Plugin
 		}
 		else if (state == GameState.LOGGED_IN)
 		{
+			loggedInAtMs = System.currentTimeMillis();
 			refreshAccountStateOnClientThread();
 			refreshGeOffersOnClientThread(false);
 		}
@@ -435,7 +509,9 @@ public class BankGePriceAlertsPlugin extends Plugin
 			}
 			pruneGeNotifiedLocked();
 		}
-		recomputeGeOffersAndNotify(true);
+		boolean allowNotify = loggedInAtMs > 0L
+			&& (System.currentTimeMillis() - loggedInAtMs) >= RELOG_GE_BURST_SUPPRESS_MS;
+		recomputeGeOffersAndNotify(allowNotify);
 	}
 
 	@Subscribe
@@ -732,7 +808,7 @@ public class BankGePriceAlertsPlugin extends Plugin
 		{
 			for (Item item : items)
 			{
-				if (item == null || item.getId() <= 0)
+				if (item == null || item.getId() <= 0 || item.getId() == ItemID.BANK_FILLER)
 				{
 					continue;
 				}
@@ -771,15 +847,25 @@ public class BankGePriceAlertsPlugin extends Plugin
 		Set<Integer> placeholderSnapshot = placeholders.isEmpty()
 			? Collections.emptySet()
 			: Collections.unmodifiableSet(placeholders);
+		boolean bankChanged;
+		boolean placeholdersChanged;
 		synchronized (stateLock)
 		{
+			bankChanged = !snapshot.equals(bankCounts);
+			placeholdersChanged = !placeholderSnapshot.equals(placeholderIds);
 			bankCounts = snapshot;
 			placeholderIds = placeholderSnapshot;
 		}
 		if (activeAccountHash != -1L)
 		{
-			storage.saveBankCache(activeAccountHash, snapshot);
-			storage.savePlaceholderCache(activeAccountHash, placeholderSnapshot);
+			if (bankChanged)
+			{
+				storage.saveBankCache(activeAccountHash, snapshot);
+			}
+			if (placeholdersChanged)
+			{
+				storage.savePlaceholderCache(activeAccountHash, placeholderSnapshot);
+			}
 		}
 		recomputeReportAndNotify(true);
 	}
@@ -833,21 +919,31 @@ public class BankGePriceAlertsPlugin extends Plugin
 
 	private void reschedulePricePolling(long initialDelaySeconds)
 	{
-		if (scheduler == null || scheduler.isShutdown())
+		ScheduledExecutorService exec = scheduler;
+		if (!running || exec == null || exec.isShutdown())
 		{
 			return;
 		}
-		if (scheduledPoll != null)
+		ScheduledFuture<?> prevPoll = scheduledPoll;
+		if (prevPoll != null)
 		{
-			scheduledPoll.cancel(false);
+			prevPoll.cancel(false);
 		}
+		final long pollGen = sessionGen.get();
 		long periodSeconds = Math.max(5, config.refreshIntervalMinutes()) * 60L;
-		scheduledPoll = scheduler.scheduleAtFixedRate(
-			() -> fetchWikiPricesBackground(false),
-			Math.max(0L, initialDelaySeconds),
-			periodSeconds,
-			TimeUnit.SECONDS
-		);
+		try
+		{
+			scheduledPoll = exec.scheduleAtFixedRate(
+				() -> fetchWikiPricesBackground(false, pollGen),
+				Math.max(0L, initialDelaySeconds),
+				periodSeconds,
+				TimeUnit.SECONDS
+			);
+		}
+		catch (RejectedExecutionException ignored)
+		{
+			// Shutdown raced with poll scheduling
+		}
 	}
 
 	public String requestManualRefresh()
@@ -863,17 +959,30 @@ public class BankGePriceAlertsPlugin extends Plugin
 		{
 			return "Refresh already in progress...";
 		}
-		if (scheduler == null || scheduler.isShutdown())
+		ScheduledExecutorService exec = scheduler;
+		if (!running || exec == null || exec.isShutdown())
 		{
 			return "Poller is not active";
 		}
+		final long reqGen = sessionGen.get();
 		lastManualRefreshEpochMs = now;
-		scheduler.execute(() -> fetchWikiPricesBackground(true));
-		return "Refreshing OSRS Wiki prices...";
+		try
+		{
+			exec.execute(() -> fetchWikiPricesBackground(true, reqGen));
+			return "Refreshing OSRS Wiki prices...";
+		}
+		catch (RejectedExecutionException ex)
+		{
+			return "Poller is not active";
+		}
 	}
 
-	private void fetchWikiPricesBackground(boolean manual)
+	private void fetchWikiPricesBackground(boolean manual, long expectedGen)
 	{
+		if (!running || sessionGen.get() != expectedGen)
+		{
+			return;
+		}
 		if (!fetchInProgress.compareAndSet(false, true))
 		{
 			return;
@@ -882,6 +991,10 @@ public class BankGePriceAlertsPlugin extends Plugin
 		try
 		{
 			Map<Integer, WikiPriceEntry> fetched = wikiPriceClient.fetchAllPrices();
+			if (!running || sessionGen.get() != expectedGen)
+			{
+				return;
+			}
 			if (fetched.isEmpty())
 			{
 				lastErrorMessage = "OSRS Wiki returned empty price data";
@@ -895,29 +1008,35 @@ public class BankGePriceAlertsPlugin extends Plugin
 			lastErrorMessage = null;
 			recomputeReportAndNotify(true);
 			recomputeGeOffersAndNotify(true);
-			if (manual && panel != null)
+			if (manual)
 			{
 				final int count = fetched.size();
 				SwingUtilities.invokeLater(() ->
 				{
-					if (panel != null)
+					BankGePriceAlertsPanel p = panel;
+					if (running && p != null)
 					{
-						panel.setStatusMessage("Updated " + String.format(Locale.US, "%,d", count) + " Wiki GE prices", false);
+						p.setStatusMessage("Updated " + String.format(Locale.US, "%,d", count) + " Wiki GE prices", false);
 					}
 				});
 			}
 		}
-		catch (IOException ex)
+		catch (IOException | RuntimeException ex)
 		{
+			if (!running || sessionGen.get() != expectedGen)
+			{
+				return;
+			}
 			log.warn("Failed to fetch OSRS Wiki prices", ex);
 			lastErrorMessage = "Wiki fetch failed (will retry)";
-			if (manual && panel != null)
+			if (manual)
 			{
 				SwingUtilities.invokeLater(() ->
 				{
-					if (panel != null)
+					BankGePriceAlertsPanel p = panel;
+					if (running && p != null)
 					{
-						panel.setStatusMessage("Wiki price refresh failed — check connection", true);
+						p.setStatusMessage("Wiki price refresh failed - check connection", true);
 					}
 				});
 			}
@@ -925,7 +1044,10 @@ public class BankGePriceAlertsPlugin extends Plugin
 		finally
 		{
 			fetchInProgress.set(false);
-			notifyPanelRefresh();
+			if (running && sessionGen.get() == expectedGen)
+			{
+				notifyPanelRefresh();
+			}
 		}
 	}
 
@@ -961,33 +1083,45 @@ public class BankGePriceAlertsPlugin extends Plugin
 			inFlightTimeseries.put(key, waiters);
 		}
 
-		if (scheduler == null || scheduler.isShutdown())
+		ScheduledExecutorService exec = scheduler;
+		if (!running || exec == null || exec.isShutdown())
 		{
 			deliverTimeseriesResult(key, Collections.emptyList(), "Poller inactive");
 			return;
 		}
 
-		scheduler.execute(() ->
+		final long reqGen = sessionGen.get();
+		try
 		{
-			try
+			exec.execute(() ->
 			{
-				List<PriceTimeseriesPoint> pts = wikiPriceClient.fetchTimeseries(
-					itemId,
-					range,
-					System.currentTimeMillis() / 1000L
-				);
-				synchronized (timeseriesLock)
+				try
 				{
-					timeseriesCache.put(key, new CachedTimeseries(System.currentTimeMillis(), pts));
+					List<PriceTimeseriesPoint> pts = wikiPriceClient.fetchTimeseries(
+						itemId,
+						range,
+						System.currentTimeMillis() / 1000L
+					);
+					if (running && sessionGen.get() == reqGen)
+					{
+						synchronized (timeseriesLock)
+						{
+							timeseriesCache.put(key, new CachedTimeseries(System.currentTimeMillis(), pts));
+						}
+					}
+					deliverTimeseriesResult(key, pts, null);
 				}
-				deliverTimeseriesResult(key, pts, null);
-			}
-			catch (IOException ex)
-			{
-				log.debug("Failed to fetch Wiki timeseries for {} ({})", itemId, range, ex);
-				deliverTimeseriesResult(key, Collections.emptyList(), "Trend unavailable");
-			}
-		});
+				catch (IOException | RuntimeException ex)
+				{
+					log.debug("Failed to fetch Wiki timeseries for {} ({})", itemId, range, ex);
+					deliverTimeseriesResult(key, Collections.emptyList(), "Trend unavailable");
+				}
+			});
+		}
+		catch (RejectedExecutionException ex)
+		{
+			deliverTimeseriesResult(key, Collections.emptyList(), "Poller inactive");
+		}
 	}
 
 	private void deliverTimeseriesResult(
@@ -1074,37 +1208,72 @@ public class BankGePriceAlertsPlugin extends Plugin
 		if (allowNotifications && report.isPricesLoaded() && client.getGameState() == GameState.LOGGED_IN)
 		{
 			List<AlertEvaluation> toFire = new ArrayList<>();
-			boolean rulesModified = false;
+			long cooldownMs = params.getCooldownMs();
 
 			synchronized (stateLock)
 			{
+				boolean rulesModified = false;
 				for (AlertEvaluation eval : report.getAlertEvaluations())
 				{
-					if (eval.shouldNotifyNow())
+					if (!eval.shouldNotifyNow())
 					{
-						PriceAlertRule liveRule = findRuleLocked(eval.getRule().getId());
-						if (liveRule != null)
-						{
-							liveRule.setLastTriggeredEpochMs(now);
-							if (liveRule.isOneShot())
-							{
-								liveRule.setEnabled(false);
-							}
-							toFire.add(eval);
-							rulesModified = true;
-						}
+						continue;
 					}
+					String ruleId = eval.getRule().getId();
+					int idx = findRuleIndexLocked(ruleId);
+					if (idx < 0)
+					{
+						continue;
+					}
+					PriceAlertRule liveRule = alertRules.get(idx);
+					if (!liveRule.isEnabled())
+					{
+						continue;
+					}
+					boolean liveCooldown = liveRule.getLastTriggeredEpochMs() > 0L
+						&& (now - liveRule.getLastTriggeredEpochMs()) < cooldownMs;
+					if (liveCooldown)
+					{
+						continue;
+					}
+					int liveQty = bankCounts.getOrDefault(liveRule.getItemId(), 0);
+					if (liveRule.isOnlyWhenBanked() && liveQty <= 0)
+					{
+						continue;
+					}
+					PriceAlertRule updatedRule = liveRule.withTriggered(now, true);
+					alertRules.set(idx, updatedRule);
+					toFire.add(new AlertEvaluation(
+						updatedRule,
+						eval.getCurrentPrice(),
+						eval.getLatestHigh(),
+						eval.getLatestLow(),
+						liveQty,
+						eval.isPlaceholderInBank(),
+						eval.isConditionMet(),
+						true,
+						eval.isTriggered(),
+						true,
+						eval.getDistancePercent(),
+						eval.getCurrentChangePercent(),
+						eval.isValid24h(),
+						eval.isStaleQuoteBlocked(),
+						eval.getPriceBasis()
+					));
+					rulesModified = true;
 				}
 				if (rulesModified)
 				{
 					storage.saveAlerts(alertRules);
 					ruleSnapshot = new ArrayList<>(alertRules);
+					bankSnapshot = bankCounts;
+					placeholderSnapshot = placeholderIds;
+					priceSnapshot = wikiPrices;
 				}
 			}
 
 			if (!toFire.isEmpty())
 			{
-				dispatchNotifications(toFire);
 				latestReport = BankMoverAnalyzer.analyze(
 					bankSnapshot,
 					placeholderSnapshot,
@@ -1113,6 +1282,7 @@ public class BankGePriceAlertsPlugin extends Plugin
 					lookup,
 					params
 				);
+				dispatchNotifications(toFire);
 			}
 		}
 
@@ -1134,12 +1304,14 @@ public class BankGePriceAlertsPlugin extends Plugin
 
 		long now = System.currentTimeMillis();
 		long cooldownMs = Math.max(5, config.alertCooldownMinutes()) * 60_000L;
+		long maxQuoteAgeSec = Math.max(0, config.maxQuoteAgeHours()) * 3600L;
 		GeOffersReport report = GeOfferAnalyzer.analyze(
 			offerSnapshot,
 			priceSnapshot,
 			now,
 			cooldownMs,
-			notifiedSnapshot
+			notifiedSnapshot,
+			maxQuoteAgeSec
 		);
 		latestGeReport = report;
 
@@ -1153,24 +1325,32 @@ public class BankGePriceAlertsPlugin extends Plugin
 			{
 				for (GeOfferEvaluation eval : report.getEvaluations())
 				{
-					if (eval.isShouldNotifyNow())
+					if (!eval.isShouldNotifyNow())
 					{
-						geUndercutNotifiedMs.put(eval.getOffer().getOfferKey(), now);
-						toNotify.add(eval);
+						continue;
 					}
+					String key = eval.getOffer().getOfferKey();
+					Long prev = geUndercutNotifiedMs.get(key);
+					if (prev != null && prev > 0L && (now - prev) < cooldownMs)
+					{
+						continue;
+					}
+					geUndercutNotifiedMs.put(key, now);
+					toNotify.add(eval);
 				}
 				notifiedSnapshot = new HashMap<>(geUndercutNotifiedMs);
 			}
 			if (!toNotify.isEmpty())
 			{
-				dispatchGeUndercutNotifications(toNotify);
 				latestGeReport = GeOfferAnalyzer.analyze(
 					offerSnapshot,
 					priceSnapshot,
 					now,
 					cooldownMs,
-					notifiedSnapshot
+					notifiedSnapshot,
+					maxQuoteAgeSec
 				);
+				dispatchGeUndercutNotifications(toNotify);
 			}
 		}
 
@@ -1331,28 +1511,29 @@ public class BankGePriceAlertsPlugin extends Plugin
 		@Nullable String existingId,
 		int itemId,
 		String itemName,
-		AlertCondition condition,
+		@Nullable AlertCondition condition,
 		long targetPrice,
 		double targetPercent,
 		boolean onlyWhenBanked,
 		boolean oneShot)
 	{
+		AlertCondition safeCondition = condition != null ? condition : AlertCondition.SELL_ABOVE;
 		PriceAlertRule saved;
 		synchronized (stateLock)
 		{
 			PriceAlertRule existing = findRuleLocked(existingId);
 			if (existing != null)
 			{
-				boolean resetCooldown = existing.getCondition() != condition
+				boolean resetCooldown = existing.getCondition() != safeCondition
 					|| existing.getItemId() != itemId
-					|| (!condition.isPercentCondition() && existing.getTargetPrice() != targetPrice)
-					|| (condition.isPercentCondition() && Double.compare(existing.getTargetPercent(), targetPercent) != 0);
+					|| (!safeCondition.isPercentCondition() && existing.getTargetPrice() != targetPrice)
+					|| (safeCondition.isPercentCondition() && Double.compare(existing.getTargetPercent(), targetPercent) != 0);
 				alertRules.remove(existing);
 				saved = new PriceAlertRule(
 					existing.getId(),
 					itemId,
 					itemName,
-					condition,
+					safeCondition,
 					targetPrice,
 					targetPercent,
 					existing.isEnabled(),
@@ -1368,7 +1549,7 @@ public class BankGePriceAlertsPlugin extends Plugin
 					UUID.randomUUID().toString(),
 					itemId,
 					itemName,
-					condition,
+					safeCondition,
 					targetPrice,
 					targetPercent,
 					true,
@@ -1388,6 +1569,10 @@ public class BankGePriceAlertsPlugin extends Plugin
 
 		clientThread.invokeLater(() ->
 		{
+			if (!running)
+			{
+				return;
+			}
 			cacheItemMetadataOnClientThread(itemId);
 			recomputeReportAndNotify(false);
 		});
@@ -1399,13 +1584,14 @@ public class BankGePriceAlertsPlugin extends Plugin
 		boolean newState;
 		synchronized (stateLock)
 		{
-			PriceAlertRule rule = findRuleLocked(ruleId);
-			if (rule == null)
+			int idx = findRuleIndexLocked(ruleId);
+			if (idx < 0)
 			{
 				return false;
 			}
+			PriceAlertRule rule = alertRules.get(idx);
 			newState = !rule.isEnabled();
-			rule.setEnabled(newState);
+			alertRules.set(idx, rule.withEnabled(newState));
 			storage.saveAlerts(alertRules);
 		}
 		recomputeReportAndNotify(false);
@@ -1416,12 +1602,13 @@ public class BankGePriceAlertsPlugin extends Plugin
 	{
 		synchronized (stateLock)
 		{
-			PriceAlertRule rule = findRuleLocked(ruleId);
-			if (rule == null)
+			int idx = findRuleIndexLocked(ruleId);
+			if (idx < 0)
 			{
 				return;
 			}
-			rule.setLastTriggeredEpochMs(System.currentTimeMillis());
+			PriceAlertRule rule = alertRules.get(idx);
+			alertRules.set(idx, rule.withTriggered(System.currentTimeMillis(), false));
 			storage.saveAlerts(alertRules);
 		}
 		recomputeReportAndNotify(false);
@@ -1450,11 +1637,12 @@ public class BankGePriceAlertsPlugin extends Plugin
 		int count = 0;
 		synchronized (stateLock)
 		{
-			for (PriceAlertRule rule : alertRules)
+			for (int i = 0; i < alertRules.size(); i++)
 			{
+				PriceAlertRule rule = alertRules.get(i);
 				if (triggeredIds.contains(rule.getId()))
 				{
-					rule.setLastTriggeredEpochMs(now);
+					alertRules.set(i, rule.withTriggered(now, false));
 					count++;
 				}
 			}
@@ -1602,24 +1790,30 @@ public class BankGePriceAlertsPlugin extends Plugin
 	@Nullable
 	private PriceAlertRule findRuleLocked(@Nullable String id)
 	{
+		int idx = findRuleIndexLocked(id);
+		return idx >= 0 ? alertRules.get(idx) : null;
+	}
+
+	private int findRuleIndexLocked(@Nullable String id)
+	{
 		if (id == null)
 		{
-			return null;
+			return -1;
 		}
-		for (PriceAlertRule r : alertRules)
+		for (int i = 0; i < alertRules.size(); i++)
 		{
-			if (id.equals(r.getId()))
+			if (id.equals(alertRules.get(i).getId()))
 			{
-				return r;
+				return i;
 			}
 		}
-		return null;
+		return -1;
 	}
 
 	private void notifyPanelRefresh()
 	{
 		BankGePriceAlertsPanel currentPanel = panel;
-		if (currentPanel != null)
+		if (running && currentPanel != null)
 		{
 			SwingUtilities.invokeLater(currentPanel::refreshView);
 		}

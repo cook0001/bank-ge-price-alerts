@@ -15,8 +15,69 @@ public final class GeTaxCalculator
 	static
 	{
 		Set<Integer> exempt = new HashSet<>();
+		// Bonds
 		exempt.add(ItemID.OSRS_BOND);
 		exempt.add(ItemID.BOUGHT_OSRS_BOND);
+		// Energy potions
+		exempt.add(ItemID._4DOSE1ENERGY);
+		exempt.add(ItemID._3DOSE1ENERGY);
+		exempt.add(ItemID._2DOSE1ENERGY);
+		exempt.add(ItemID._1DOSE1ENERGY);
+		// Low-level combat consumables
+		exempt.add(ItemID.BRONZE_ARROW);
+		exempt.add(ItemID.BRONZE_DART);
+		exempt.add(ItemID.IRON_ARROW);
+		exempt.add(ItemID.IRON_DART);
+		exempt.add(ItemID.MINDRUNE);
+		exempt.add(ItemID.STEEL_ARROW);
+		exempt.add(ItemID.STEEL_DART);
+		// Low-level food
+		exempt.add(ItemID.BASS);
+		exempt.add(ItemID.BREAD);
+		exempt.add(ItemID.CAKE);
+		exempt.add(ItemID.COOKED_CHICKEN);
+		exempt.add(ItemID.COOKED_MEAT);
+		exempt.add(ItemID.HERRING);
+		exempt.add(ItemID.LOBSTER);
+		exempt.add(ItemID.MACKEREL);
+		exempt.add(ItemID.MEAT_PIE);
+		exempt.add(ItemID.PIKE);
+		exempt.add(ItemID.SALMON);
+		exempt.add(ItemID.SHRIMP);
+		exempt.add(ItemID.TUNA);
+		// Teleports & jewellery
+		exempt.add(ItemID.POH_TABLET_ARDOUGNETELEPORT);
+		exempt.add(ItemID.POH_TABLET_CAMELOTTELEPORT);
+		exempt.add(ItemID.POH_TABLET_FORTISTELEPORT);
+		exempt.add(ItemID.POH_TABLET_FALADORTELEPORT);
+		exempt.add(ItemID.NECKLACE_OF_MINIGAMES_8);
+		exempt.add(ItemID.POH_TABLET_KOURENDTELEPORT);
+		exempt.add(ItemID.POH_TABLET_LUMBRIDGETELEPORT);
+		exempt.add(ItemID.RING_OF_DUELING_8);
+		exempt.add(ItemID.POH_TABLET_TELEPORTTOHOUSE);
+		exempt.add(ItemID.POH_TABLET_VARROCKTELEPORT);
+		// Tools
+		exempt.add(ItemID.CHISEL);
+		exempt.add(ItemID.GARDENING_TROWEL);
+		exempt.add(ItemID.GLASSBLOWINGPIPE);
+		exempt.add(ItemID.HAMMER);
+		exempt.add(ItemID.NEEDLE);
+		exempt.add(ItemID.PESTLE_AND_MORTAR);
+		exempt.add(ItemID.RAKE);
+		exempt.add(ItemID.POH_SAW);
+		exempt.add(ItemID.SECATEURS);
+		exempt.add(ItemID.DIBBER);
+		exempt.add(ItemID.SHEARS);
+		exempt.add(ItemID.SPADE);
+		exempt.add(ItemID.WATERING_CAN_0);
+		exempt.add(ItemID.WATERING_CAN_1);
+		exempt.add(ItemID.WATERING_CAN_2);
+		exempt.add(ItemID.WATERING_CAN_3);
+		exempt.add(ItemID.WATERING_CAN_4);
+		exempt.add(ItemID.WATERING_CAN_5);
+		exempt.add(ItemID.WATERING_CAN_6);
+		exempt.add(ItemID.WATERING_CAN_7);
+		exempt.add(ItemID.WATERING_CAN_8);
 		EXEMPT_ITEM_IDS = Collections.unmodifiableSet(exempt);
 	}
 

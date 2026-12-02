@@ -304,4 +304,42 @@ public class BankMoverAndAlertEngineTest
 		assertTrue(staleEval.isStaleQuoteBlocked());
 		assertFalse(staleEval.isTriggered());
 	}
+
+	@Test
+	public void skipsZeroDeltaLowVolCountAndEvaluatesTopOfferAndMissing24h()
+	{
+		Map<Integer, Integer> bank = new HashMap<>();
+		bank.put(LOW_VOL_ID, 1);  // Volume 2 < 20, flat price -> delta 0 must NOT increment staleOrLowVolDeltaCount
+		bank.put(SHARK_ID, 10);   // Value 8k < 100k, low vol delta != 0 -> sub-threshold must NOT increment count
+
+		Map<Integer, WikiPriceEntry> prices = new HashMap<>();
+		long freshSec = NOW_EPOCH_SEC - 120L;
+		prices.put(LOW_VOL_ID, new WikiPriceEntry(LOW_VOL_ID, 500_000, 500_000, freshSec, freshSec, 500_000, 500_000, 1, 1));
+		prices.put(SHARK_ID, new WikiPriceEntry(SHARK_ID, 800, 800, freshSec, freshSec, 700, 700, 1, 1));
+		prices.put(WHIP_ID, new WikiPriceEntry(WHIP_ID, 1_660_000, 1_640_000, freshSec, freshSec, 0, 0, 50, 50));
+
+		PriceAlertRule topOfferSell = new PriceAlertRule("top-sell", WHIP_ID, "Abyssal whip", AlertCondition.SELL_ABOVE, 1_660_000L, true, false, 0L);
+		PriceAlertRule no24hPct = new PriceAlertRule("no-24h", WHIP_ID, "Abyssal whip", AlertCondition.MOVE_UP_PCT, 1L, 5.0, true, false, false, 0L);
+
+		AnalysisParams params = new AnalysisParams(
+			5.0, 100_000L, 20L, 24 * 3600L, 30 * 60_000L, NOW_EPOCH_MS, MoverSortMode.STACK_GP_DELTA, PriceBasis.TOP_OFFER);
+		BankMarketReport report = BankMoverAnalyzer.analyze(
+			bank, Collections.emptySet(), prices, Arrays.asList(topOfferSell, no24hPct), METADATA, params);
+
+		assertEquals(0, report.getStaleOrLowVolDeltaCount());
+
+		AlertEvaluation topEval = report.getAlertEvaluations().stream()
+			.filter(e -> "top-sell".equals(e.getRule().getId()))
+			.findFirst()
+			.orElseThrow(AssertionError::new);
+		assertTrue(topEval.isTriggered());
+		assertEquals(1_660_000L, topEval.getCurrentPrice());
+
+		AlertEvaluation missing24hEval = report.getAlertEvaluations().stream()
+			.filter(e -> "no-24h".equals(e.getRule().getId()))
+			.findFirst()
+			.orElseThrow(AssertionError::new);
+		assertFalse(missing24hEval.isValid24h());
+		assertFalse(missing24hEval.isTriggered());
+	}
 }

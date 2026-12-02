@@ -17,10 +17,12 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import javax.inject.Inject;
 import javax.inject.Singleton;
 import lombok.Value;
 import lombok.extern.slf4j.Slf4j;
+import okhttp3.Call;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
@@ -38,12 +40,22 @@ public class WikiPriceClient
 
 	private final OkHttpClient okHttpClient;
 	private final Gson gson;
+	private final Set<Call> activeCalls = ConcurrentHashMap.newKeySet();
 
 	@Inject
 	public WikiPriceClient(OkHttpClient okHttpClient, Gson gson)
 	{
 		this.okHttpClient = okHttpClient;
 		this.gson = gson;
+	}
+
+	public void cancelActiveRequests()
+	{
+		for (Call call : activeCalls)
+		{
+			call.cancel();
+		}
+		activeCalls.clear();
 	}
 
 	@Value
@@ -149,7 +161,9 @@ public class WikiPriceClient
 			.header("User-Agent", USER_AGENT)
 			.header("Accept", "application/json")
 			.build();
-		try (Response response = okHttpClient.newCall(request).execute())
+		Call call = okHttpClient.newCall(request);
+		activeCalls.add(call);
+		try (Response response = call.execute())
 		{
 			if (!response.isSuccessful())
 			{
@@ -162,16 +176,16 @@ public class WikiPriceClient
 			}
 			return body.string();
 		}
+		finally
+		{
+			activeCalls.remove(call);
+		}
 	}
 
-	public static Map<Integer, LatestQuote> parseLatestJson(Gson gson, String json)
+	public static Map<Integer, LatestQuote> parseLatestJson(Gson gson, String json) throws IOException
 	{
 		Map<Integer, LatestQuote> out = new HashMap<>(4096);
-		JsonObject data = extractDataObject(gson, json);
-		if (data == null)
-		{
-			return out;
-		}
+		JsonObject data = extractDataObject(gson, json, "/latest");
 		for (Map.Entry<String, JsonElement> entry : data.entrySet())
 		{
 			int itemId = parseItemId(entry.getKey());
@@ -192,14 +206,10 @@ public class WikiPriceClient
 		return out;
 	}
 
-	public static Map<Integer, DailyQuote> parse24hJson(Gson gson, String json)
+	public static Map<Integer, DailyQuote> parse24hJson(Gson gson, String json) throws IOException
 	{
 		Map<Integer, DailyQuote> out = new HashMap<>(4096);
-		JsonObject data = extractDataObject(gson, json);
-		if (data == null)
-		{
-			return out;
-		}
+		JsonObject data = extractDataObject(gson, json, "/24h");
 		for (Map.Entry<String, JsonElement> entry : data.entrySet())
 		{
 			int itemId = parseItemId(entry.getKey());
@@ -248,25 +258,24 @@ public class WikiPriceClient
 		return Collections.unmodifiableMap(merged);
 	}
 
-	private static JsonObject extractDataObject(Gson gson, String json)
+	private static JsonObject extractDataObject(Gson gson, String json, String endpointLabel) throws IOException
 	{
 		if (json == null || json.trim().isEmpty())
 		{
-			return null;
+			throw new IOException("Empty OSRS Wiki price payload from " + endpointLabel);
 		}
 		try
 		{
 			JsonObject root = gson.fromJson(json, JsonObject.class);
 			if (root == null || !root.has("data") || !root.get("data").isJsonObject())
 			{
-				return null;
+				throw new IOException("Malformed OSRS Wiki price payload from " + endpointLabel + ": missing data object");
 			}
 			return root.getAsJsonObject("data");
 		}
 		catch (JsonSyntaxException ex)
 		{
-			log.warn("Failed to parse OSRS Wiki price payload", ex);
-			return null;
+			throw new IOException("Invalid JSON in OSRS Wiki price payload from " + endpointLabel, ex);
 		}
 	}
 

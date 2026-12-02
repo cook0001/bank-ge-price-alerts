@@ -76,6 +76,7 @@ public final class BankMoverAnalyzer
 		boolean inCooldown;
 		double distancePercent;
 		double currentChangePercent;
+		boolean valid24h;
 		boolean staleQuoteBlocked;
 		PriceBasis priceBasis;
 
@@ -211,7 +212,10 @@ public final class BankMoverAnalyzer
 
 				if (vol < params.getMinDailyVolume() || !freshQuote)
 				{
-					staleOrLowVolDeltaCount++;
+					if (stackDelta != 0L && stackValue >= params.getMinStackValueGp())
+					{
+						staleOrLowVolDeltaCount++;
+					}
 					staleOrLowVolDeltaGp = safeAdd(staleOrLowVolDeltaGp, stackDelta);
 				}
 			}
@@ -314,13 +318,13 @@ public final class BankMoverAnalyzer
 
 			long currentPrice;
 			boolean condMet;
+			boolean has24h = price != null && price.hasValidLatest() && price.hasValid24h();
 			boolean staleQuoteBlocked = false;
 			double distancePct = 0.0;
 
 			if (cond.isPercentCondition())
 			{
 				currentPrice = price != null ? price.getLatestMid() : 0L;
-				boolean has24h = price != null && price.hasValidLatest() && price.hasValid24h();
 				boolean fresh = has24h && price.isQuoteFresh(nowEpochSec, params.getMaxQuoteAgeSec());
 				staleQuoteBlocked = has24h && !fresh;
 				condMet = fresh && rule.isPercentConditionMet(pct);
@@ -360,6 +364,7 @@ public final class BankMoverAnalyzer
 				inCooldown,
 				distancePct,
 				pct,
+				has24h,
 				staleQuoteBlocked,
 				basis
 			);

@@ -10,6 +10,7 @@ import com.bankgepricealerts.model.PriceBasis;
 import com.bankgepricealerts.model.PriceTimeseriesPoint;
 import com.bankgepricealerts.model.WikiPriceEntry;
 import com.google.gson.Gson;
+import java.io.IOException;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -42,6 +43,10 @@ public class WikiPriceParsingAndFormatTest
 		assertEquals(-1L, GpFormat.parseGp("-500"));
 		assertEquals(-1L, GpFormat.parseGp("abc"));
 		assertEquals(-1L, GpFormat.parseGp("k"));
+		assertEquals(-1L, GpFormat.parseGp("100d"));
+		assertEquals(-1L, GpFormat.parseGp("100f"));
+		assertEquals(-1L, GpFormat.parseGp("1e5"));
+		assertEquals(-1L, GpFormat.parseGp("gp100"));
 	}
 
 	@Test
@@ -49,6 +54,7 @@ public class WikiPriceParsingAndFormatTest
 	{
 		assertEquals("9,500", GpFormat.formatGp(9_500L));
 		assertEquals("125.0k", GpFormat.formatGp(125_000L));
+		assertEquals("1.00M", GpFormat.formatGp(999_999L));
 		assertEquals("1.50M", GpFormat.formatGp(1_500_000L));
 		assertEquals("15.5M", GpFormat.formatGp(15_500_000L));
 		assertEquals("2.15B", GpFormat.formatGp(2_150_000_000L));
@@ -56,12 +62,14 @@ public class WikiPriceParsingAndFormatTest
 		assertEquals("-420.0k", GpFormat.formatSignedGp(-420_000L));
 		assertEquals("+8.4%", GpFormat.formatSignedPercent(8.41));
 		assertEquals("-6.2%", GpFormat.formatSignedPercent(-6.24));
+		assertEquals("0.0%", GpFormat.formatSignedPercent(-0.02));
+		assertEquals("0.0%", GpFormat.formatSignedPercent(0.02));
 		assertEquals("+8%", GpFormat.formatShortBadgePercent(8.4));
 		assertEquals("-6%", GpFormat.formatShortBadgePercent(-6.2));
 	}
 
 	@Test
-	public void parsesAndMergesWikiLatestAnd24hPayloads()
+	public void parsesAndMergesWikiLatestAnd24hPayloads() throws IOException
 	{
 		String latestJson = "{\"data\":{"
 			+ "\"4151\":{\"high\":1540000,\"highTime\":1700000100,\"low\":1500000,\"lowTime\":1700000050},"
@@ -96,11 +104,51 @@ public class WikiPriceParsingAndFormatTest
 	}
 
 	@Test
-	public void malformedWikiJsonReturnsEmptyMapSafely()
+	public void malformedWikiJsonThrowsIoException()
 	{
-		assertTrue(WikiPriceClient.parseLatestJson(gson, "{not json").isEmpty());
-		assertTrue(WikiPriceClient.parse24hJson(gson, "{\"other\":123}").isEmpty());
-		assertTrue(WikiPriceClient.parseLatestJson(gson, "").isEmpty());
+		for (String bad : Arrays.asList("{not json", "{\"other\":123}", ""))
+		{
+			boolean threwLatest = false;
+			try
+			{
+				WikiPriceClient.parseLatestJson(gson, bad);
+			}
+			catch (IOException expected)
+			{
+				threwLatest = true;
+			}
+			assertTrue("Expected IOException for latest payload: " + bad, threwLatest);
+
+			boolean threwDaily = false;
+			try
+			{
+				WikiPriceClient.parse24hJson(gson, bad);
+			}
+			catch (IOException expected)
+			{
+				threwDaily = true;
+			}
+			assertTrue("Expected IOException for 24h payload: " + bad, threwDaily);
+		}
+	}
+
+	@Test
+	public void copyOnWriteRuleTransitionsDoNotMutateOriginals()
+	{
+		PriceAlertRule original = new PriceAlertRule("r1", 4151, "Abyssal whip", AlertCondition.SELL_ABOVE, 1_600_000L, 0.0, true, false, true, 0L);
+		PriceAlertRule disabled = original.withEnabled(false);
+		PriceAlertRule triggered = original.withTriggered(9_999L, true);
+		PriceAlertRule snoozed = original.withTriggered(5_555L, false);
+
+		assertTrue(original.isEnabled());
+		assertEquals(0L, original.getLastTriggeredEpochMs());
+
+		assertFalse(disabled.isEnabled());
+		assertFalse(triggered.isEnabled());
+		assertEquals(9_999L, triggered.getLastTriggeredEpochMs());
+
+		assertTrue(snoozed.isEnabled());
+		assertEquals(5_555L, snoozed.getLastTriggeredEpochMs());
 	}
 
 	@Test

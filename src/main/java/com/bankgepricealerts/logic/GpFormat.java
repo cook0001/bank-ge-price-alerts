@@ -21,9 +21,11 @@ public final class GpFormat
 		}
 		String cleaned = raw.trim().toLowerCase(Locale.ROOT)
 			.replace(",", "")
-			.replace("_", "")
-			.replace("gp", "")
-			.trim();
+			.replace("_", "");
+		if (cleaned.endsWith("gp"))
+		{
+			cleaned = cleaned.substring(0, cleaned.length() - 2).trim();
+		}
 		if (cleaned.isEmpty())
 		{
 			return -1L;
@@ -47,7 +49,7 @@ public final class GpFormat
 			cleaned = cleaned.substring(0, cleaned.length() - 1).trim();
 		}
 
-		if (cleaned.isEmpty())
+		if (cleaned.isEmpty() || !cleaned.matches("^[+]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)$"))
 		{
 			return -1L;
 		}
@@ -77,7 +79,7 @@ public final class GpFormat
 	{
 		long abs = Math.abs(gp);
 		String prefix = gp < 0L ? "-" : "";
-		if (abs >= 1_000_000_000L)
+		if (abs >= 999_950_000L)
 		{
 			return String.format(Locale.US, "%s%.2fB", prefix, abs / 1_000_000_000.0);
 		}
@@ -85,7 +87,7 @@ public final class GpFormat
 		{
 			return String.format(Locale.US, "%s%.1fM", prefix, abs / 1_000_000.0);
 		}
-		if (abs >= 1_000_000L)
+		if (abs >= 999_950L)
 		{
 			return String.format(Locale.US, "%s%.2fM", prefix, abs / 1_000_000.0);
 		}
@@ -111,8 +113,13 @@ public final class GpFormat
 		{
 			return "0.0%";
 		}
-		String sign = pct > 0.0 ? "+" : "";
-		return String.format(Locale.US, "%s%.1f%%", sign, pct);
+		double rounded = Math.round(pct * 10.0) / 10.0;
+		if (rounded == 0.0)
+		{
+			return "0.0%";
+		}
+		String sign = rounded > 0.0 ? "+" : "";
+		return String.format(Locale.US, "%s%.1f%%", sign, rounded);
 	}
 
 	public static String formatShortBadgePercent(double pct)

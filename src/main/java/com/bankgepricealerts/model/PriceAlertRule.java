@@ -35,21 +35,29 @@ public class PriceAlertRule
 		}
 	}
 
-	private String id;
-	private int itemId;
-	private String itemName;
-	private AlertCondition condition;
-	private long targetPrice;
-	private double targetPercent;
-	private boolean enabled;
-	private boolean onlyWhenBanked;
-	private boolean oneShot;
-	private long lastTriggeredEpochMs;
+	private final String id;
+	private final int itemId;
+	private final String itemName;
+	private final AlertCondition condition;
+	private final long targetPrice;
+	private final double targetPercent;
+	private final boolean enabled;
+	private final boolean onlyWhenBanked;
+	private final boolean oneShot;
+	private final long lastTriggeredEpochMs;
 
 	public PriceAlertRule()
 	{
+		this.id = "";
+		this.itemId = 0;
+		this.itemName = "";
 		this.condition = AlertCondition.SELL_ABOVE;
+		this.targetPrice = 1L;
+		this.targetPercent = 0.0;
 		this.enabled = true;
+		this.onlyWhenBanked = false;
+		this.oneShot = false;
+		this.lastTriggeredEpochMs = 0L;
 	}
 
 	public PriceAlertRule(
@@ -118,9 +126,36 @@ public class PriceAlertRule
 		return condition != null ? condition : AlertCondition.SELL_ABOVE;
 	}
 
-	public void setCondition(AlertCondition condition)
+	public PriceAlertRule withEnabled(boolean enabled)
 	{
-		this.condition = condition != null ? condition : AlertCondition.SELL_ABOVE;
+		return new PriceAlertRule(
+			id,
+			itemId,
+			itemName,
+			condition,
+			targetPrice,
+			targetPercent,
+			enabled,
+			onlyWhenBanked,
+			oneShot,
+			lastTriggeredEpochMs
+		);
+	}
+
+	public PriceAlertRule withTriggered(long triggerEpochMs, boolean applyOneShot)
+	{
+		return new PriceAlertRule(
+			id,
+			itemId,
+			itemName,
+			condition,
+			targetPrice,
+			targetPercent,
+			applyOneShot && oneShot ? false : enabled,
+			onlyWhenBanked,
+			oneShot,
+			triggerEpochMs
+		);
 	}
 
 	public long getTargetPrice()
@@ -128,19 +163,9 @@ public class PriceAlertRule
 		return Math.max(1L, targetPrice);
 	}
 
-	public void setTargetPrice(long targetPrice)
-	{
-		this.targetPrice = Math.max(1L, targetPrice);
-	}
-
 	public double getTargetPercent()
 	{
 		return getCondition().isPercentCondition() ? clampPercent(targetPercent) : 0.0;
-	}
-
-	public void setTargetPercent(double targetPercent)
-	{
-		this.targetPercent = getCondition().isPercentCondition() ? clampPercent(targetPercent) : 0.0;
 	}
 
 	public boolean isEnabled()
@@ -148,19 +173,9 @@ public class PriceAlertRule
 		return enabled;
 	}
 
-	public void setEnabled(boolean enabled)
-	{
-		this.enabled = enabled;
-	}
-
 	public boolean isOnlyWhenBanked()
 	{
 		return onlyWhenBanked;
-	}
-
-	public void setOnlyWhenBanked(boolean onlyWhenBanked)
-	{
-		this.onlyWhenBanked = onlyWhenBanked;
 	}
 
 	public boolean isOneShot()
@@ -168,19 +183,9 @@ public class PriceAlertRule
 		return oneShot;
 	}
 
-	public void setOneShot(boolean oneShot)
-	{
-		this.oneShot = oneShot;
-	}
-
 	public long getLastTriggeredEpochMs()
 	{
 		return Math.max(0L, lastTriggeredEpochMs);
-	}
-
-	public void setLastTriggeredEpochMs(long lastTriggeredEpochMs)
-	{
-		this.lastTriggeredEpochMs = Math.max(0L, lastTriggeredEpochMs);
 	}
 
 	public boolean isConditionMet(long currentPrice)

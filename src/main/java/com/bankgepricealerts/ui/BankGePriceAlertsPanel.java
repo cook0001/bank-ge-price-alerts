@@ -191,6 +191,7 @@ public class BankGePriceAlertsPanel extends PluginPanel
 	private boolean targetManuallyEdited = false;
 	private boolean programmaticTargetUpdate = false;
 	private int sparklineRequestToken = 0;
+	private int iconRequestToken = 0;
 	private final Timer searchDebounceTimer;
 	private final Timer clockRefreshTimer;
 
@@ -1148,7 +1149,7 @@ public class BankGePriceAlertsPanel extends PluginPanel
 		}
 		else if (cond.isPercentCondition())
 		{
-			if (eval.getCurrentPrice() > 0L && !eval.isStaleQuoteBlocked())
+			if (eval.isValid24h() && !eval.isStaleQuoteBlocked())
 			{
 				statePill.setText(GpFormat.formatSignedPercent(eval.getCurrentChangePercent()));
 				statePill.setBackground(SURFACE_BG);
@@ -1187,7 +1188,7 @@ public class BankGePriceAlertsPanel extends PluginPanel
 			boolean isUp = cond == AlertCondition.MOVE_UP_PCT;
 			String op = isUp ? ">=" : "<=";
 			double signedTarget = isUp ? rule.getTargetPercent() : -rule.getTargetPercent();
-			String nowPct = eval.getCurrentPrice() > 0L ? GpFormat.formatSignedPercent(eval.getCurrentChangePercent()) : "--";
+			String nowPct = eval.isValid24h() ? GpFormat.formatSignedPercent(eval.getCurrentChangePercent()) : "--";
 			priceLbl.setText("24h " + nowPct + "  " + op + " " + GpFormat.formatSignedPercent(signedTarget));
 			if (eval.getCurrentPrice() > 0L)
 			{
@@ -1441,7 +1442,7 @@ public class BankGePriceAlertsPanel extends PluginPanel
 			}
 			else if (matched > shown)
 			{
-				JLabel moreLbl = new JLabel("Showing top " + shown + " of " + matched + " items — narrow with search");
+				JLabel moreLbl = new JLabel("Showing top " + shown + " of " + matched + " items - narrow with search");
 				moreLbl.setFont(FontManager.getRunescapeSmallFont());
 				moreLbl.setForeground(TEXT_DIM);
 				moreLbl.setAlignmentX(Component.LEFT_ALIGNMENT);
@@ -1954,6 +1955,10 @@ public class BankGePriceAlertsPanel extends PluginPanel
 					long suggested = Math.max(1L, Math.round(live * mult));
 					setTargetFieldProgrammatically(Long.toString(suggested));
 				}
+				else
+				{
+					setTargetFieldProgrammatically("");
+				}
 			}
 		}
 	}
@@ -2081,6 +2086,7 @@ public class BankGePriceAlertsPanel extends PluginPanel
 	{
 		if (selectedItemId <= 0)
 		{
+			selectedIconLabel.putClientProperty("bankge.iconToken", ++iconRequestToken);
 			selectedIconLabel.setIcon(null);
 			selectedNameLabel.setText("No item selected");
 			selectedPriceLabel.setText("Search above or click + Alert on a bank mover");
@@ -2375,6 +2381,9 @@ public class BankGePriceAlertsPanel extends PluginPanel
 
 	private void bindScaledIcon(JLabel label, int itemId, int maxW, int maxH)
 	{
+		final int token = ++iconRequestToken;
+		label.putClientProperty("bankge.iconToken", token);
+
 		String cacheKey = itemId + ":" + maxW + "x" + maxH;
 		ImageIcon cached = scaledIconCache.get(cacheKey);
 		if (cached != null)
@@ -2383,15 +2392,15 @@ public class BankGePriceAlertsPanel extends PluginPanel
 			return;
 		}
 
+		label.setIcon(null);
 		AsyncBufferedImage img = itemManager.getImage(itemId);
 		if (img == null)
 		{
-			label.setIcon(null);
 			return;
 		}
-		Runnable apply = () ->
+		img.onLoaded(() -> SwingUtilities.invokeLater(() ->
 		{
-			if (disposed)
+			if (disposed || !Integer.valueOf(token).equals(label.getClientProperty("bankge.iconToken")))
 			{
 				return;
 			}
@@ -2414,9 +2423,7 @@ public class BankGePriceAlertsPanel extends PluginPanel
 			ImageIcon icon = new ImageIcon(scaled);
 			scaledIconCache.put(cacheKey, icon);
 			label.setIcon(icon);
-		};
-		apply.run();
-		img.onLoaded(() -> SwingUtilities.invokeLater(apply));
+		}));
 	}
 
 	private JPanel buildEmptyStateCard(
