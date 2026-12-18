@@ -45,6 +45,10 @@ Live prices, 24-hour averages, and on-demand sparkline history are fetched from 
 - Bank Highlights: Independent toggles for triggered alerts, 24h movers, dashed `BUY` placeholder markers, bank hover tooltips, and customizable border/badge colors.
 - GE Offers: Optional chat and desktop notifications when an active GE offer is undercut or outbid.
 
+## Support
+
+Optional support is welcome via [GitHub Sponsors](https://github.com/sponsors/cook0001) or [Ko-fi](https://ko-fi.com/patchcraft).
+
 ## License
 
 BSD 2-Clause License. See [LICENSE](LICENSE).
